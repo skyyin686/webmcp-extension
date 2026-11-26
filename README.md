@@ -70,7 +70,7 @@ There are a number of possible annotations you can set:
 There are rules that apply to all of your tools, regardless of the annotations
 you may set:
 
-- Tool results are limited to 8,000 characters (`MAX_TOOL_RESPONSE_CHARS`),
+- Tool results are limited to 30,000 characters (`MAX_TOOL_RESPONSE_CHARS`),
   and a warning is shared. This prevents the page from flooding the model's
   context
 - "Allow for this chat" is kept until the chat is reset or the panel is closed.

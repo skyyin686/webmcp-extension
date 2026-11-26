@@ -15,7 +15,7 @@ import { type WebMCPTool } from '../types/index.js';
  */
 
 /** Tool results longer than this are cut, so a page cannot flood the model's context. */
-export const MAX_TOOL_RESPONSE_CHARS = 8000;
+export const MAX_TOOL_RESPONSE_CHARS = 30000;
 
 export function applyTokenLimit(result: unknown): unknown {
   if (result === undefined || result === null) return result;

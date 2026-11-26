@@ -18,23 +18,35 @@ test('applyTokenLimit leaves responses under the maximum character limit untouch
   assert.equal(applyTokenLimit(undefined), undefined);
 });
 
+test('applyTokenLimit leaves string and JSON payloads up to 30,000 characters untouched', () => {
+  const jsonOverhead = JSON.stringify({ content: '' }).length;
+  for (const length of [29999, 30000]) {
+    const stringPayload = 'A'.repeat(length);
+    assert.equal(applyTokenLimit(stringPayload), stringPayload);
+
+    const objectPayload = { content: 'X'.repeat(length - jsonOverhead) };
+    assert.equal(applyTokenLimit(objectPayload), objectPayload);
+  }
+});
+
 test('applyTokenLimit truncates oversized string payloads and appends security warning', () => {
-  const oversizedPayload = 'A'.repeat(MAX_TOOL_RESPONSE_CHARS + 500);
-  const result = applyTokenLimit(oversizedPayload) as string;
+  const oversizedPayload = 'A'.repeat(30001);
+  const result = applyTokenLimit(oversizedPayload);
 
   assert.ok(typeof result === 'string');
-  assert.ok(result.startsWith('A'.repeat(MAX_TOOL_RESPONSE_CHARS)));
+  assert.equal(result.split('\n\n')[0], oversizedPayload.slice(0, MAX_TOOL_RESPONSE_CHARS));
   assert.ok(result.includes('WEBMCP_SECURITY_WARNING'));
-  assert.ok(result.includes('Tool response exceeded maximum allowable limit'));
+  assert.ok(result.includes('Tool response exceeded maximum allowable limit (30001 > 30000 characters)'));
 });
 
 test('applyTokenLimit truncates oversized JSON payloads and appends security warning', () => {
   const largeObject = {
-    content: 'X'.repeat(MAX_TOOL_RESPONSE_CHARS + 200),
+    content: 'X'.repeat(30001 - JSON.stringify({ content: '' }).length),
   };
-  const result = applyTokenLimit(largeObject) as string;
+  const result = applyTokenLimit(largeObject);
 
   assert.ok(typeof result === 'string');
+  assert.equal(result.split('\n\n')[0], JSON.stringify(largeObject).slice(0, MAX_TOOL_RESPONSE_CHARS));
   assert.ok(result.includes('WEBMCP_SECURITY_WARNING'));
-  assert.ok(result.includes('Tool response exceeded maximum allowable limit'));
+  assert.ok(result.includes('Tool response exceeded maximum allowable limit (30001 > 30000 characters)'));
 });
