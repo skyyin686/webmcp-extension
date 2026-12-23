@@ -12,14 +12,22 @@ import {
   useSyncExternalStore,
 } from 'react';
 import { formatErrorMessage } from '../services/backendBridge.js';
+import { readAttachment } from '../services/attachments.js';
+import {
+  AttachmentValidationError, isImageAttachment, MAX_CHAT_IMAGE_BYTES, ON_DEVICE_IMAGE_NOTICE,
+  validateAttachmentFile, validateAttachmentSelection,
+} from '../../../shared/attachments.ts';
 import { endChat, getSpotlighting, sendChatTurn } from '../services/chatBridge.js';
-import { executeTabTool, getTabInfo, requestTabTools, ToolError } from '../services/extensionBridge.js';
+import { executeTabTool, getChrome, getTabInfo, getToolExecutionTarget, requestTabTools, ToolError, type ToolExecutionTarget } from '../services/extensionBridge.js';
 import { tabSessions } from '../services/tabSessionStore.js';
 import { buildToolDecls, decodeToolName } from '../services/toolEncoder.js';
 import {
   applyToolPermissionDecision,
+  clearPanelToolPermissions,
   clearSessionToolPermissions,
+  hasPanelToolPermission,
   isGrantEligible,
+  isPanelGrantEligible,
   needsToolPermission,
   originOfUrl,
   type ToolPermissionDecision,
@@ -33,6 +41,7 @@ import {
 import { DEFAULT_TOOL_ROUND_LIMITS, ToolRoundLimitError, type ToolRoundLimits } from '../services/toolRoundLimits.js';
 import {
   type ActivityEntry,
+  type AttachmentDraft,
   type ChatMessage,
   type ChatTurnRequest,
   type ChatTurnResponse,
@@ -63,6 +72,11 @@ export interface UseAgentSessionOptions {
 export interface UseAgentSessionReturn {
   userPrompt: string;
   setUserPrompt: Dispatch<SetStateAction<string>>;
+  attachments: AttachmentDraft[];
+  attachmentError: string | null;
+  attachmentChat: boolean;
+  handleAddAttachments: (files: File[]) => Promise<void>;
+  handleRemoveAttachment: (id: string) => void;
   messages: ChatMessage[];
   /** The reply being written right now, until it becomes one of `messages`. */
   streamingText: string;
@@ -166,9 +180,12 @@ function waitForAnswer<T>(
 function askToolPermission(
   tabId: number,
   signal: AbortSignal,
-  prompt: Omit<PendingToolPermission, 'allow' | 'allowAlways' | 'deny'> & { canAllowAlways: boolean }
+  prompt: Omit<PendingToolPermission, 'allow' | 'allowAlways' | 'allowUntilClose' | 'deny'> & {
+    canAllowAlways: boolean;
+    canAllowUntilClose: boolean;
+  }
 ): Promise<ToolPermissionDecision> {
-  const { canAllowAlways, ...details } = prompt;
+  const { canAllowAlways, canAllowUntilClose, ...details } = prompt;
   return waitForAnswer<ToolPermissionDecision>(
     signal,
     'deny',
@@ -181,8 +198,9 @@ function askToolPermission(
           allow: settle('allow'),
           // Only offered where the grant would mean what the button says: a
           // known tool, in the top frame, of a page with an origin, and never
-          // for something that may be irreversible.
+          // for something that may be irreversible or disclose file contents.
           allowAlways: canAllowAlways ? settle('allowAlways') : undefined,
+          allowUntilClose: canAllowUntilClose ? settle('allowUntilClose') : undefined,
           deny: settle('deny'),
         },
       }),
@@ -265,15 +283,44 @@ export function useAgentSession(
     toolRoundLimitsRef.current = options?.toolRoundLimits ?? DEFAULT_TOOL_ROUND_LIMITS;
   }, [options?.toolRoundLimits]);
 
-  // Cleanup in-flight requests on unmount: the panel is closing, and nothing
-  // is left to show a reply to.
+  // Clear on the real side-panel close event as well as document teardown.
   useEffect(() => {
-    return () => {
+    const chromeApi = getChrome();
+    let disposed = false;
+    const releasePanel = () => {
       for (const tabId of tabSessions.tabIds()) {
         tabSessions.getInternals(tabId).abortController?.abort();
-        tabSessions.update(tabId, { pendingPermission: null, pendingCheckpoint: null, busy: false });
+        const state = tabSessions.getState(tabId);
+        const hasImages = [...state.attachments, ...state.messages.flatMap((message) => message.attachments ?? [])]
+          .some((file) => file.kind === 'image');
+        if (hasImages) tabSessions.resetChat(tabId, { onDevice: onDeviceModelRef.current });
+        else tabSessions.update(tabId, { pendingPermission: null, pendingCheckpoint: null, busy: false });
       }
       clearSessionToolPermissions();
+      clearPanelToolPermissions();
+    };
+    const onClosed = (info: chrome.sidePanel.PanelClosedInfo) => {
+      if (info.path.replace(/^\//, '') !== 'sidepanel/index.html') return;
+      if (!chromeApi?.windows?.getCurrent) {
+        console.warn('[WebMCP] Could not identify the panel window. Temporary tool permissions were cleared.');
+        releasePanel();
+        return;
+      }
+      void chromeApi.windows.getCurrent().then((panelWindow) => {
+        if (!disposed && panelWindow.id === info.windowId) releasePanel();
+      }).catch(() => {
+        if (disposed) return;
+        console.warn('[WebMCP] Could not identify the panel window. Temporary tool permissions were cleared.');
+        releasePanel();
+      });
+    };
+    chromeApi?.sidePanel?.onClosed?.addListener(onClosed);
+    if (typeof window !== 'undefined') window.addEventListener?.('pagehide', releasePanel);
+    return () => {
+      disposed = true;
+      chromeApi?.sidePanel?.onClosed?.removeListener(onClosed);
+      if (typeof window !== 'undefined') window.removeEventListener?.('pagehide', releasePanel);
+      releasePanel();
     };
   }, []);
 
@@ -286,6 +333,67 @@ export function useAgentSession(
     },
     [activeTabId]
   );
+
+  const handleAddAttachments = useCallback(async (files: File[]) => {
+    const tabId = activeTabId;
+    if (tabId == null || files.length === 0) return;
+    if (tabSessions.getState(tabId).busy) {
+      tabSessions.update(tabId, { attachmentError: 'Wait for the reply to finish before adding attachments.' });
+      return;
+    }
+    const existing = tabSessions.getState(tabId).attachments;
+    try {
+      validateAttachmentSelection([...existing, ...files]);
+      if (onDeviceModelRef.current && files.some((file) => validateAttachmentFile(file.name, file.size).startsWith('image/'))) {
+        throw new AttachmentValidationError(ON_DEVICE_IMAGE_NOTICE);
+      }
+    } catch (error) {
+      tabSessions.update(tabId, {
+        attachmentError: error instanceof AttachmentValidationError ? error.message : 'Could not attach the selected files.',
+      });
+      return;
+    }
+
+    const drafts: AttachmentDraft[] = files.map((file) => ({
+      id: crypto.randomUUID(), name: file.name, size: file.size, status: 'reading',
+      ...(validateAttachmentFile(file.name, file.size).startsWith('image/') && { kind: 'image' as const }),
+    }));
+    tabSessions.update(tabId, { attachments: [...existing, ...drafts], attachmentError: null });
+    for (const [index, file] of files.entries()) {
+      const draft = drafts[index];
+      if (!tabSessions.getState(tabId).attachments.some((item) => item.id === draft.id)) continue;
+      let completed: AttachmentDraft;
+      try {
+        const prepared = await readAttachment(file);
+        if (prepared.preview && tabSessions.imageBytes(tabId) + prepared.size > MAX_CHAT_IMAGE_BYTES) {
+          URL.revokeObjectURL(prepared.preview.url);
+          throw new AttachmentValidationError('Images in one chat must total 16 MiB or less. Start a new chat to attach more images.');
+        }
+        completed = { ...draft, ...prepared, status: 'ready' };
+      } catch (error) {
+        completed = {
+          ...draft, status: 'error',
+          error: error instanceof AttachmentValidationError ? error.message : 'Could not read this file. Remove it and select it again.',
+        };
+      }
+      // A late file read must not revive a removed file, a reset chat or a closed tab.
+      if (!tabSessions.getState(tabId).attachments.some((item) => item.id === draft.id)) {
+        if (completed.preview) URL.revokeObjectURL(completed.preview.url);
+        continue;
+      }
+      tabSessions.update(tabId, (previous) => ({
+        attachments: previous.attachments.map((item) => item.id === draft.id ? completed : item),
+      }));
+    }
+  }, [activeTabId]);
+
+  const handleRemoveAttachment = useCallback((id: string) => {
+    if (activeTabId == null) return;
+    tabSessions.update(activeTabId, (previous) => ({
+      attachments: previous.attachments.filter((file) => file.id !== id),
+      attachmentError: null,
+    }));
+  }, [activeTabId]);
 
   // Dedicated cancellation handler
   const handleStop = useCallback(() => {
@@ -324,7 +432,17 @@ export function useAgentSession(
     if (state.busy) return;
 
     const textToSend = state.userPrompt.trim();
-    if (!textToSend) return;
+    if (!textToSend && state.attachments.length === 0) return;
+    if (state.attachments.some((file) => file.status !== 'ready')) {
+      tabSessions.update(tabId, { attachmentError: 'Wait for the files to finish reading, or remove any failed attachments.' });
+      return;
+    }
+    const attachments = state.attachments.flatMap((file) => file.status === 'ready' ? [file.attachment] : []);
+    if (onDeviceModelRef.current && attachments.some(isImageAttachment)) {
+      tabSessions.update(tabId, { attachmentError: ON_DEVICE_IMAGE_NOTICE });
+      return;
+    }
+    const attachmentChat = state.attachmentChat || attachments.length > 0;
 
     // The browser holds a single on-device session, so two tabs cannot be
     // mid-turn on it at once. Saying so beats quietly wrecking both.
@@ -399,10 +517,20 @@ export function useAgentSession(
     tabSessions.update(tabId, (previous) => ({
       busy: true,
       userPrompt: '',
+      attachments: [],
+      attachmentError: null,
+      attachmentChat,
       pendingPermission: null,
       pendingCheckpoint: null,
       activityLog: [],
-      messages: [...previous.messages, { id: generateId(), role: 'user', text: textToSend }],
+      messages: [...previous.messages, {
+        id: generateId(), role: 'user', text: textToSend,
+        ...(attachments.length > 0 && {
+          attachments: state.attachments.map(({ id, name, size, kind, preview }) => ({
+            id, name, size, ...(kind && { kind }), ...(preview && { preview }),
+          })),
+        }),
+      }],
     }));
 
     /**
@@ -426,46 +554,75 @@ export function useAgentSession(
       }
 
       const entry = logActivity(name);
-      const origin = currentOrigin();
       // Explicit frameId from the tool call takes precedence over fallback tool metadata.
       const toolFrameId = frameId ?? targetTool.frameId ?? 0;
-      const permissionQuery = {
-        sensitiveActionAlerts: sensitiveActionAlertsRef.current,
-        origin,
-        toolName: targetTool.name,
-        tabId,
-        readOnlyHint: targetTool.readOnlyHint,
-        consequentialHint: targetTool.consequentialHint,
-        toolFrameId,
-      };
-
-      if (needsToolPermission(permissionQuery)) {
-        const decision = await askToolPermission(tabId, signal, {
-          toolName: targetTool.name,
-          toolDescription: targetTool.description,
-          origin: origin || undefined,
-          consequential: targetTool.consequentialHint === true,
-          canAllowAlways: isGrantEligible(permissionQuery),
-        });
-        if (signal.aborted) return null;
-
-        // Verify that the tab has not navigated to a different origin while awaiting permission.
-        if (currentOrigin() !== origin) {
-          completeActivity(entry);
-          return toolResponse(call, { error: 'Page origin changed before tool execution was approved.' });
-        }
-        if (!applyToolPermissionDecision(decision, permissionQuery)) {
-          completeActivity(entry);
-          return toolResponse(call, { error: 'User denied permission to execute this tool.' });
-        }
-      }
-
       try {
+        const inputArgs = attachmentChat ? structuredClone(call.args) : call.args;
+        const basePermissionQuery = {
+          sensitiveActionAlerts: sensitiveActionAlertsRef.current,
+          origin: currentOrigin(),
+          toolName: targetTool.name,
+          tabId,
+          readOnlyHint: targetTool.readOnlyHint,
+          consequentialHint: targetTool.consequentialHint,
+          attachmentChat,
+          inputArgs,
+          toolFrameId,
+        };
+        let target: ToolExecutionTarget | undefined;
+        if (attachmentChat) {
+          target = await getToolExecutionTarget(turnTabId, toolFrameId);
+        } else if (needsToolPermission(basePermissionQuery) || hasPanelToolPermission(targetTool.name)) {
+          try {
+            target = await getToolExecutionTarget(turnTabId, toolFrameId);
+          } catch {
+            // Preserve ordinary one-call permissions, but never offer or apply a site grant without verification.
+            console.warn('[WebMCP] Could not verify the tool website. Panel-lifetime permission is unavailable for this call.');
+          }
+        }
+        if (signal.aborted) return null;
+        const origin = target?.origin ?? basePermissionQuery.origin;
+        const permissionQuery = { ...basePermissionQuery, origin, verifiedOrigin: target?.origin };
+
+        if (needsToolPermission(permissionQuery)) {
+          const decision = await askToolPermission(tabId, signal, {
+            toolName: targetTool.name,
+            toolDescription: targetTool.description,
+            origin: origin || undefined,
+            consequential: targetTool.consequentialHint === true,
+            ...(attachmentChat && target && {
+              attachmentConsent: { origin: target.origin, argumentsJson: JSON.stringify(inputArgs, null, 2) },
+            }),
+            canAllowAlways: isGrantEligible(permissionQuery),
+            canAllowUntilClose: isPanelGrantEligible(permissionQuery),
+          });
+          if (signal.aborted) return null;
+
+          if (decision === 'deny') {
+            completeActivity(entry);
+            return toolResponse(call, { error: 'User denied permission to execute this tool.' });
+          }
+          if (target) {
+            const latest = await getToolExecutionTarget(turnTabId, toolFrameId);
+            if (signal.aborted) return null;
+            if (latest.origin !== target.origin || latest.documentId !== target.documentId) {
+              completeActivity(entry);
+              return toolResponse(call, { error: 'The target page changed while waiting for permission. Request this tool again for fresh approval. No parameters were sent.' });
+            }
+          } else if (currentOrigin() !== origin) {
+            completeActivity(entry);
+            return toolResponse(call, { error: 'Page origin changed before tool execution was approved.' });
+          }
+          applyToolPermissionDecision(decision, permissionQuery);
+        }
+
         // Security Note: This is where you might utilize a critic to check that the
         // tool call and parameters align with the user's intent before execution.
         let movedToNewTab = false;
         attemptedCalls++;
-        const rawRes = await executeTabTool(name, call.args, toolFrameId, turnTabId, {
+        const rawRes = await executeTabTool(name, inputArgs, toolFrameId, turnTabId, {
+          ...(target && { documentId: target.documentId }),
+          ...(attachmentChat && { privateContent: true }),
           onTabChanged: (movedTabId) => {
             turnTabId = movedTabId;
             movedToNewTab = true;
@@ -520,8 +677,11 @@ export function useAgentSession(
       let currentResult: ChatTurnResponse = await sendChatTurn(
         {
           message: textToSend,
+          ...(attachments.length > 0 && { attachments }),
+          ...(attachmentChat && { attachmentChat: true }),
           tools: toolDecls,
           chatId: internals.chatId,
+          ...(internals.hasModelHistory && { resume: true }),
         },
         { signal, onDevice: onDeviceModelRef.current, onText }
       );
@@ -533,6 +693,7 @@ export function useAgentSession(
       if (currentResult.chatId) {
         internals.chatId = currentResult.chatId;
       }
+      internals.hasModelHistory = true;
 
       let messageRendered = false;
       // Rounds of tool calls run so far: replies that asked for tools, however
@@ -577,6 +738,7 @@ export function useAgentSession(
                     })
                   ),
                   tools: buildToolDecls(toolsView.current),
+                  ...(attachmentChat && { attachmentChat: true }),
                   chatId: internals.chatId,
                 },
                 { signal, onDevice: onDeviceModelRef.current, onText, stopOnToolCall: true }
@@ -617,6 +779,7 @@ export function useAgentSession(
             {
               toolResponses,
               tools: updatedTools,
+              ...(attachmentChat && { attachmentChat: true }),
               chatId: internals.chatId,
             },
             { signal, onDevice: onDeviceModelRef.current, onText }
@@ -667,7 +830,10 @@ export function useAgentSession(
       // calls ran. That is no failure, and the chat goes on, as after any stop
       // at the limit.
       const atLimit = err instanceof ToolRoundLimitError;
-      if (!atLimit) console.error('[WebMCP] Error during chat turn:', formatErrorMessage(err), err);
+      if (!atLimit) {
+        if (attachmentChat) console.error('[WebMCP] Attachment chat failed. Error details omitted to protect file contents.');
+        else console.error('[WebMCP] Error during chat turn:', formatErrorMessage(err), err);
+      }
       addMessage({
         id: generateId(),
         role: 'error',
@@ -676,9 +842,18 @@ export function useAgentSession(
             ? err.message
             : 'Something went wrong while processing your request. Please try again.',
       });
-      if (internals.chatId && !atLimit) {
+      if (attachmentChat) {
+        // Do not invite replaying the original task after an approved tool may have changed the page.
+        if (attemptedCalls === 0) {
+          tabSessions.update(tabId, (previous) => ({
+            userPrompt: previous.userPrompt || textToSend,
+            attachments: previous.attachments.length > 0 ? previous.attachments : state.attachments,
+          }));
+        }
+      } else if (internals.chatId && !atLimit) {
         endChat(internals.chatId, { onDevice: onDeviceModelRef.current });
         internals.chatId = undefined;
+        internals.hasModelHistory = false;
       }
     } finally {
       if (!signal.aborted) {
@@ -693,6 +868,11 @@ export function useAgentSession(
   return {
     userPrompt: session.userPrompt,
     setUserPrompt,
+    attachments: session.attachments,
+    attachmentError: session.attachmentError,
+    attachmentChat: session.attachmentChat,
+    handleAddAttachments,
+    handleRemoveAttachment,
     messages: session.messages,
     streamingText: session.streamingText,
     busy: session.busy,

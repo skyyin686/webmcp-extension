@@ -9,6 +9,8 @@ import assert from 'node:assert/strict';
 import type { ModelMessage } from 'ai';
 import { appendTurnMessages } from '../../server/tools.ts';
 import { endAllChats, endChat, sendChatTurn } from '../../extension/sidepanel/services/chatBridge.js';
+import { sendOnDeviceChat } from '../../extension/sidepanel/services/promptApiBackend.js';
+import { makeImage } from '../imageFixtures.js';
 
 function stubServer(replies: Array<Record<string, unknown> | Error>) {
   const original = globalThis.fetch;
@@ -64,6 +66,32 @@ test('sendChatTurn forwards requests to /api/chat and returns text and functionC
   }
 });
 
+test('sendChatTurn preserves tools and tool responses in private attachment turns and rejects oversized JSON before sending', async () => {
+  const server = stubServer([{ text: 'Read the file.' }, { text: 'Tool result received.' }]);
+  const attachment = { name: 'notes.txt', mediaType: 'text/plain', text: 'File contents' };
+  const tools = [{ name: 'page_tool', description: 'A page tool', parameters: {} }];
+  try {
+    await sendChatTurn({
+      message: 'Summarize',
+      attachments: [attachment],
+      tools,
+    });
+    assert.deepEqual(server.sent[0].body.attachments, [attachment]);
+    assert.deepEqual(server.sent[0].body.tools, tools);
+    assert.equal(server.sent[0].body.attachmentChat, true);
+    const toolResponses = [{ functionResponse: { name: 'page_tool', response: { result: 'File-derived result' } } }];
+    await sendChatTurn({ chatId: 'file-chat', toolResponses, tools, attachmentChat: true });
+    assert.deepEqual(server.sent[1].body.toolResponses, toolResponses);
+    assert.deepEqual(server.sent[1].body.tools, tools);
+    assert.equal(server.sent[1].body.attachmentChat, true);
+    await assert.rejects(sendChatTurn({ attachments: [attachment], toolResponses }), /not to tool results/);
+    await assert.rejects(sendChatTurn({ message: 'a'.repeat(1024 * 1024), attachments: [attachment] }), /1 MiB request limit/);
+    assert.equal(server.sent.length, 2);
+  } finally {
+    server.restore();
+  }
+});
+
 test('endChat ends one server chat, endAllChats ends them all', async () => {
   const server = stubServer([]);
   try {
@@ -83,6 +111,25 @@ test('endChat ends one server chat, endAllChats ends them all', async () => {
     endAllChats({ onDevice: true });
     await new Promise((r) => setTimeout(r, 10));
     assert.equal(server.sent.length, 2);
+  } finally {
+    server.restore();
+  }
+});
+
+test('images use the larger bounded request budget, and on-device never falls back to the server', async () => {
+  const server = stubServer([{ text: 'Image received.' }]);
+  const image = await makeImage();
+  try {
+    const emptyBody = { message: '', attachments: [image], attachmentChat: true };
+    const size = new TextEncoder().encode(JSON.stringify(emptyBody)).byteLength;
+    const message = 'a'.repeat(6 * 1024 * 1024 - size);
+    await sendChatTurn({ ...emptyBody, message });
+    assert.equal(server.sent.length, 1);
+    assert.deepEqual(server.sent[0].body.attachments, [image]);
+    await assert.rejects(sendChatTurn({ ...emptyBody, message: message + 'a' }), /6 MiB request limit/);
+    await assert.rejects(sendChatTurn({ attachments: [image] }, { onDevice: true }), /not supported by the on-device backend/);
+    await assert.rejects(sendOnDeviceChat({ attachments: [image] }), /Nothing was sent to a server/);
+    assert.equal(server.sent.length, 1);
   } finally {
     server.restore();
   }

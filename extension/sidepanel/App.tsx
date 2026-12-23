@@ -5,6 +5,7 @@
 
 import React, { useState, useEffect, useRef } from 'react';
 import { ChatBubble } from './components/ChatBubble.js';
+import { AttachmentList } from './components/AttachmentList.js';
 import { WebMCPToolsDialogue } from './components/WebMCPToolsDialogue.js';
 import { IPHPopover } from './components/IPHPopover.js';
 import { ConsentScreen } from './screens/ConsentScreen.js';
@@ -74,6 +75,11 @@ export function App() {
   const {
     userPrompt,
     setUserPrompt,
+    attachments,
+    attachmentError,
+    attachmentChat,
+    handleAddAttachments,
+    handleRemoveAttachment,
     messages,
     streamingText,
     busy,
@@ -87,6 +93,8 @@ export function App() {
   } = useAgentSession(activeTabId, { sensitiveActionAlerts, onDeviceModel, origin });
   // The agent is waiting on the user: to allow a tool, or to keep using tools.
   const waitingOnUser = Boolean(pendingPermission || pendingCheckpoint);
+  const hasInput = Boolean(userPrompt.trim() || attachments.length > 0);
+  const attachmentsReady = attachments.every((file) => file.status === 'ready');
 
   const handleToggleOnDeviceModel = () => {
     // Switching backends mid-response would pull the conversation out from
@@ -222,6 +230,7 @@ export function App() {
                         return (
                           <div key={msg.id} className="user-bubble">
                             {msg.text}
+                            <AttachmentList attachments={msg.attachments ?? []} />
                           </div>
                         );
                       }
@@ -237,7 +246,7 @@ export function App() {
                             />
                             {msg.text && (
                               <div className="ai-response">
-                                <MarkdownText content={msg.text} />
+                                <MarkdownText content={msg.text} privateContent={attachmentChat} />
                               </div>
                             )}
                           </React.Fragment>
@@ -273,7 +282,7 @@ export function App() {
                     {/* The reply as it is written. Not a live region: announcing every chunk would be noise, and the finished message is what gets read. */}
                     {busy && streamingText && (
                       <div className="ai-response">
-                        <MarkdownText content={streamingText} streaming />
+                        <MarkdownText content={streamingText} streaming privateContent={attachmentChat} />
                       </div>
                     )}
 
@@ -312,6 +321,14 @@ export function App() {
               )}
 
               <ChatBubble
+                attachments={attachments}
+                onRemoveAttachment={handleRemoveAttachment}
+                attachmentError={attachmentError}
+                attachmentNotice={attachmentChat || attachments.length > 0
+                  ? `${onDeviceModel
+                    ? 'Files are processed on this device.'
+                    : "On send, file contents go to the server's configured model."} Page tools may share file data. Calls need confirmation unless read-only with no parameters or explicitly allowed until this panel closes. Irreversible actions always ask.`
+                  : undefined}
                 showTab={Boolean(domain && domain !== 'New Tab')}
                 tabProps={{
                   domain: domain || 'New Tab',
@@ -327,8 +344,11 @@ export function App() {
                   onSubmit: handleSendPrompt,
                 }}
                 toolbarProps={{
-                  actionVariant: busy ? 'stop' : userPrompt.trim() ? 'send' : 'live',
+                  actionVariant: busy ? 'stop' : hasInput ? 'send' : 'live',
+                  actionDisabled: !busy && (!hasInput || !attachmentsReady || activeTabId == null),
                   onActionClick: busy ? handleStop : handleSendPrompt,
+                  onAttachFiles: (files) => { void handleAddAttachments(files); },
+                  attachmentsDisabled: busy || activeTabId == null,
                   onSettingsClick: () => setShowSettings(true),
                 }}
                 permissionProps={
@@ -338,8 +358,10 @@ export function App() {
                         toolDescription: pendingPermission.toolDescription,
                         origin: pendingPermission.origin,
                         consequential: pendingPermission.consequential,
+                        attachmentConsent: pendingPermission.attachmentConsent,
                         onAllow: pendingPermission.allow,
                         onAlwaysAllow: pendingPermission.allowAlways,
+                        onAllowUntilClose: pendingPermission.allowUntilClose,
                         onDeny: pendingPermission.deny,
                       }
                     : null

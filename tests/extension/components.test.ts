@@ -25,6 +25,7 @@ import { SettingsScreen } from '../../extension/sidepanel/screens/SettingsScreen
 import { AllowToolPermissionCard } from '../../extension/sidepanel/components/AllowToolPermissionCard.js';
 import { OnDeviceModelStatus, getCompactingFraction } from '../../extension/sidepanel/components/OnDeviceModelStatus.js';
 import { ContextMeter } from '../../extension/sidepanel/components/ContextMeter.js';
+import { AttachmentList } from '../../extension/sidepanel/components/AttachmentList.js';
 
 test('ButtonUI renders Play Arrow and Square Stop buttons with distinct accessible labels and icons', () => {
   const playHtml = renderToString(
@@ -184,6 +185,34 @@ test('TextInput and ChatBubble render cleanly', () => {
   );
   assert.ok(bubbleHtml.includes('chat-bubble'));
   assert.ok(bubbleHtml.includes('example.com'));
+});
+
+test('attachment controls show removable file states and disable sending until files are ready', () => {
+  const html = renderToString(React.createElement(ChatBubble, {
+    textProps: { onChange: () => {} },
+    attachments: [
+      { id: 'one', name: '<img>.txt', size: 12, status: 'reading' },
+      { id: 'two', name: 'bad.csv', size: 4, status: 'error', error: 'Not valid UTF-8.' },
+    ],
+    onRemoveAttachment: () => {},
+    attachmentNotice: 'Page tools may share file data.',
+    toolbarProps: { onAttachFiles: () => {}, actionVariant: 'send', actionDisabled: true },
+  }));
+  assert.match(html, /type="file"[^>]+accept="\.txt,\.md,\.csv,\.json,\.png,\.jpg,\.jpeg,\.webp"/);
+  assert.match(html, /aria-label="Attach files"/);
+  assert.match(html, /Remove &lt;img&gt;\.txt/);
+  assert.match(html, /Reading\.\.\./);
+  assert.match(html, /role="alert">Not valid UTF-8/);
+  assert.match(html, /aria-label="send" disabled=""/);
+  assert.match(html, /Page tools may share file data/);
+  assert.doesNotMatch(html, /<img>/);
+
+  const sent = renderToString(React.createElement(AttachmentList, {
+    attachments: [{ id: 'one', name: 'sales.csv', size: 12 }],
+  }));
+  assert.match(sent, /Message attachments/);
+  assert.match(sent, /sales\.csv/);
+  assert.doesNotMatch(sent, /<button/);
 });
 
 test('ConsentScreen renders feature cards, disclaimers, and action buttons', () => {

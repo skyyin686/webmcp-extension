@@ -16,10 +16,14 @@ import { useActiveTabId } from '../../extension/sidepanel/hooks/useActiveTabId.j
 import { requestTabTools, executeTabTool, getTabInfo } from '../../extension/sidepanel/services/extensionBridge.js';
 import { resetOnDeviceChat } from '../../extension/sidepanel/services/promptApiBackend.js';
 import { tabSessions } from '../../extension/sidepanel/services/tabSessionStore.js';
-import { clearSessionToolPermissions } from '../../extension/sidepanel/services/toolPermissions.js';
+import {
+  allowToolForSession, applyToolPermissionDecision, clearPanelToolPermissions, clearSessionToolPermissions,
+  isToolAllowedForPanel,
+} from '../../extension/sidepanel/services/toolPermissions.js';
 import { MAX_TOOL_RESPONSE_CHARS } from '../../extension/sidepanel/services/toolResults.js';
 import { DEFAULT_TOOL_ROUND_LIMITS, ToolRoundLimitError } from '../../extension/sidepanel/services/toolRoundLimits.js';
 import { type ChatTurnRequest, type WebMCPTool } from '../../extension/sidepanel/types/index.js';
+import { makeImage } from '../imageFixtures.js';
 
 const BOOK_TOOL: WebMCPTool = {
   name: 'book_table',
@@ -29,7 +33,8 @@ const BOOK_TOOL: WebMCPTool = {
 
 interface SentMessage {
   tabId: number;
-  message: { action?: string; name?: string; inputArgs?: unknown };
+  message: { action?: string; name?: string; inputArgs?: unknown; privateContent?: boolean };
+  options?: chrome.tabs.MessageSendOptions;
 }
 
 interface TestChrome {
@@ -57,8 +62,8 @@ function installTestChrome(): TestChrome {
     tabs: {
       query: async () => [{ id: state.activeTabId, url: `https://tab-${state.activeTabId}.example` }] as chrome.tabs.Tab[],
       get: async (tabId: number) => ({ id: tabId, url: `https://tab-${tabId}.example` } as chrome.tabs.Tab),
-      sendMessage: async (tabId: number, message: SentMessage['message']) => {
-        state.sent.push({ tabId, message });
+      sendMessage: async (tabId: number, message: SentMessage['message'], options?: chrome.tabs.MessageSendOptions) => {
+        state.sent.push({ tabId, message, options });
         if (message.action === 'LIST_TOOLS') {
           // A report always replaces the list, which is how the wait for tools
           // to settle notices one arriving.
@@ -77,6 +82,14 @@ function installTestChrome(): TestChrome {
     } as unknown as typeof chrome.runtime,
     webNavigation: {
       getAllFrames: async () => [{ frameId: 0, url: 'https://example.com' }],
+      getFrame: async ({ tabId, frameId }: { tabId: number; frameId: number }) => ({
+        url: `https://tab-${tabId}.example`,
+        documentId: `document-${tabId}-${frameId}`,
+        documentLifecycle: 'active',
+        errorOccurred: false,
+        frameType: frameId === 0 ? 'outermost_frame' : 'sub_frame',
+        parentFrameId: frameId === 0 ? -1 : 0,
+      }),
     } as unknown as typeof chrome.webNavigation,
   } as typeof chrome;
 
@@ -172,7 +185,472 @@ function readSession(tabId: number | null, options?: UseAgentSessionOptions): Us
 function resetTabSessions(): void {
   for (const tabId of tabSessions.tabIds()) tabSessions.remove(tabId, { onDevice: true });
   clearSessionToolPermissions();
+  clearPanelToolPermissions();
 }
+
+test('attachments stay local and tab-scoped until sent, and follow-ups retain tools and file-chat protections until reset', async () => {
+  resetTabSessions();
+  const browser = installTestChrome();
+  const backend = installBackend([{ text: 'Tea is highest.' }, { text: 'Coffee is second.' }, { text: 'New chat.' }]);
+  const text = 'product,amount\ntea,20\ncoffee,10';
+  try {
+    tabSessions.update(1, { tools: [BOOK_TOOL] });
+    const tab1 = readSession(1);
+    await tab1.handleAddAttachments([new File([text], 'sales.csv')]);
+    assert.equal(backend.requests.length, 0, 'selection must not upload anything');
+    assert.equal(readSession(1).attachments[0].status, 'ready');
+    assert.deepEqual(readSession(2).attachments, []);
+
+    await tab1.handleSendPrompt();
+    assert.equal(backend.requests[0].message, '', 'files can be sent without a question');
+    assert.deepEqual(backend.requests[0].attachments, [{ name: 'sales.csv', mediaType: 'text/csv', text }]);
+    assert.ok(Array.isArray(backend.requests[0].tools) && backend.requests[0].tools.length > 0);
+    assert.equal(backend.requests[0].attachmentChat, true);
+    const first = readSession(1);
+    assert.deepEqual(first.attachments, []);
+    assert.equal(first.messages[0].attachments?.[0].name, 'sales.csv');
+    assert.equal('text' in first.messages[0].attachments![0], false, 'display metadata must not duplicate file contents');
+
+    tab1.setUserPrompt('And second?');
+    await tab1.handleSendPrompt();
+    assert.equal(backend.requests[1].chatId, backend.requests[0].chatId);
+    assert.equal(backend.requests[1].attachments, undefined, 'follow-ups do not upload the file again');
+    assert.equal(backend.requests[1].attachmentChat, true);
+    assert.deepEqual(backend.requests[1].tools, backend.requests[0].tools);
+    assert.deepEqual(readSession(2).messages, []);
+
+    tab1.handleReset();
+    assert.equal(readSession(1).attachmentChat, false);
+    assert.deepEqual(readSession(1).messages, []);
+    tab1.setUserPrompt('Use the page again');
+    await tab1.handleSendPrompt();
+    assert.ok(Array.isArray(backend.requests[2].tools) && backend.requests[2].tools.length > 0);
+  } finally {
+    resetTabSessions();
+    backend.restore();
+    browser.restore();
+  }
+});
+
+test('file reads cannot send early or revive removed files, reset chats, or closed tabs', async () => {
+  resetTabSessions();
+  const backend = installBackend([]);
+  try {
+    for (const action of ['remove', 'reset', 'close'] as const) {
+      let finish!: (bytes: ArrayBuffer) => void;
+      const bytes = new Promise<ArrayBuffer>((resolve) => { finish = resolve; });
+      class PendingFile extends File {
+        override arrayBuffer(): Promise<ArrayBuffer> { return bytes; }
+      }
+      const tab1 = readSession(1);
+      const reading = tab1.handleAddAttachments([new PendingFile(['ok'], 'notes.txt')]);
+      assert.equal(readSession(1).attachments[0].status, 'reading');
+      await tab1.handleSendPrompt();
+      assert.equal(backend.requests.length, 0);
+      assert.match(readSession(1).attachmentError ?? '', /Wait for the files/);
+      if (action === 'remove') tab1.handleRemoveAttachment(readSession(1).attachments[0].id);
+      if (action === 'reset') tab1.handleReset();
+      if (action === 'close') tabSessions.remove(1);
+      finish(new TextEncoder().encode('ok').buffer);
+      await reading;
+      assert.deepEqual(readSession(1).attachments, []);
+      if (action === 'close') assert.equal(tabSessions.tabIds().includes(1), false);
+    }
+  } finally {
+    resetTabSessions();
+    backend.restore();
+  }
+});
+
+test('failed file reads block sending, and invented page tool calls cannot expose attachments', async () => {
+  resetTabSessions();
+  const browser = installTestChrome();
+  const backend = installBackend([{ functionCalls: [{ name: '_0_missing_tool', args: { text: 'private file data' } }] }]);
+  try {
+    tabSessions.update(1, { tools: [{ ...BOOK_TOOL, readOnlyHint: true }] });
+    const tab1 = readSession(1);
+    await tab1.handleAddAttachments([
+      new File(['private file data'], 'notes.txt'),
+      new File([new Uint8Array([0xff])], 'broken.txt'),
+    ]);
+    assert.equal(readSession(1).attachments[1].status, 'error');
+    await tab1.handleSendPrompt();
+    assert.equal(backend.requests.length, 0);
+    tab1.handleRemoveAttachment(readSession(1).attachments[1].id);
+    await tab1.handleSendPrompt();
+    assert.equal(browser.sent.filter(({ message }) => message.action === 'EXECUTE_TOOL').length, 0);
+    assert.equal(readSession(1).pendingPermission, null);
+    assert.match(JSON.stringify(backend.requests[1].toolResponses), /not available on this page/);
+    assert.equal(readSession(1).attachmentChat, true);
+  } finally {
+    resetTabSessions();
+    backend.restore();
+    browser.restore();
+  }
+});
+
+for (const onDeviceModel of [false, true]) {
+  test(`file tools require fresh consent on every call and follow-up (${onDeviceModel ? 'on-device' : 'server'})`, async () => {
+    resetTabSessions();
+    const browser = installTestChrome();
+    const firstArgs = { partySize: 2, notes: 'private file data' };
+    const expectedArgs = structuredClone(firstArgs);
+    const secondArgs = { partySize: 3, notes: 'different private data' };
+    const followUpArgs = { partySize: 4 };
+    const backend = installBackend([
+      { functionCalls: [
+        { name: '_0_book_table', args: firstArgs },
+        { name: '_0_book_table', args: secondArgs },
+      ] },
+      { text: 'First turn complete.' },
+      { functionCalls: [{ name: '_0_book_table', args: followUpArgs }] },
+      { text: 'Follow-up complete.' },
+    ]);
+    const model = onDeviceModel ? installOnDeviceModel([
+      [
+        { type: 'tool-call', value: { callID: 'c1', name: '_0_book_table', arguments: firstArgs } },
+        { type: 'tool-call', value: { callID: 'c2', name: '_0_book_table', arguments: secondArgs } },
+      ],
+      ['First turn complete.'],
+      [{ type: 'tool-call', value: { callID: 'c3', name: '_0_book_table', arguments: followUpArgs } }],
+      ['Follow-up complete.'],
+    ]) : null;
+    let turn: Promise<void> | undefined;
+    try {
+      tabSessions.update(1, { tools: [{ ...BOOK_TOOL, readOnlyHint: true }], origin: 'https://tab-1.example' });
+      allowToolForSession('https://tab-1.example', BOOK_TOOL.name, 1);
+      const tab = readSession(1, { onDeviceModel, sensitiveActionAlerts: false });
+      await tab.handleAddAttachments([new File(['private file data'], 'notes.txt')]);
+      turn = tab.handleSendPrompt();
+      await waitFor(() => readSession(1).pendingPermission !== null, 'first file tool consent');
+      const first = readSession(1).pendingPermission!;
+      assert.equal(executionsIn(browser).length, 0);
+      assert.equal(first.toolName, BOOK_TOOL.name);
+      assert.deepEqual(first.attachmentConsent, { origin: 'https://tab-1.example', argumentsJson: JSON.stringify(expectedArgs, null, 2) });
+      assert.equal(first.allowAlways, undefined);
+      assert.equal(readSession(2).pendingPermission, null);
+
+      firstArgs.notes = 'changed after confirmation was displayed';
+      first.allow();
+      await waitFor(
+        () => readSession(1).pendingPermission?.attachmentConsent?.argumentsJson === JSON.stringify(secondArgs, null, 2),
+        'separate consent for the second call in a batch'
+      );
+      assert.equal(executionsIn(browser).length, 1);
+      assert.deepEqual(executionsIn(browser)[0].message.inputArgs, expectedArgs, 'dispatch must use the parameters shown for approval');
+      assert.deepEqual(executionsIn(browser)[0].options, { frameId: 0, documentId: 'document-1-0' });
+      assert.equal(executionsIn(browser)[0].message.privateContent, true);
+      assert.equal(readSession(1).pendingPermission?.allowAlways, undefined);
+      readSession(1).pendingPermission!.deny();
+      await turn;
+      assert.equal(executionsIn(browser).length, 1, 'denied tools never run');
+      assert.equal(readSession(1).messages.at(-1)?.text, 'First turn complete.');
+
+      tab.setUserPrompt('One more booking');
+      turn = tab.handleSendPrompt();
+      await waitFor(() => readSession(1).pendingPermission !== null, 'file-chat consent on a text-only follow-up');
+      assert.equal(executionsIn(browser).length, 1);
+      assert.deepEqual(JSON.parse(readSession(1).pendingPermission!.attachmentConsent!.argumentsJson), followUpArgs);
+      readSession(1).pendingPermission!.allow();
+      await turn;
+      assert.equal(executionsIn(browser).length, 2);
+      assert.equal(readSession(1).messages.at(-1)?.text, 'Follow-up complete.');
+      if (model) {
+        assert.equal(backend.requests.length, 0);
+        assert.match(JSON.stringify(model.inputs[1]), /User denied permission/);
+      } else {
+        assert.ok(backend.requests.every((request) => request.attachmentChat === true));
+        assert.match(JSON.stringify(backend.requests[1].toolResponses), /User denied permission/);
+        assert.equal(backend.requests[1].attachments, undefined);
+        assert.equal(backend.requests[3].attachments, undefined);
+      }
+    } finally {
+      resetTabSessions();
+      await turn;
+      model?.restore();
+      backend.restore();
+      browser.restore();
+    }
+  });
+}
+
+test('file consent names the actual iframe origin and pins dispatch to its document', async (t) => {
+  resetTabSessions();
+  const browser = installTestChrome();
+  const backend = installBackend([{ functionCalls: [{ name: '_7_book_table', args: { notes: 'private' } }] }, { text: 'Done.' }]);
+  const frame = await chrome.webNavigation.getFrame({ tabId: 1, frameId: 7 });
+  assert.ok(frame);
+  t.mock.method(chrome.webNavigation, 'getFrame', async () => ({ ...frame, url: 'https://embedded.example:8443/tool' }));
+  let turn: Promise<void> | undefined;
+  try {
+    tabSessions.update(1, { tools: [{ ...BOOK_TOOL, frameId: 7, readOnlyHint: true }], origin: 'https://parent.example' });
+    const tab = readSession(1, { sensitiveActionAlerts: false });
+    await tab.handleAddAttachments([new File(['private'], 'notes.txt')]);
+    turn = tab.handleSendPrompt();
+    await waitFor(() => readSession(1).pendingPermission !== null, 'iframe consent');
+    assert.equal(readSession(1).pendingPermission?.attachmentConsent?.origin, 'https://embedded.example:8443');
+    readSession(1).pendingPermission!.allow();
+    await turn;
+    assert.deepEqual(executionsIn(browser)[0].options, { frameId: 7, documentId: frame.documentId });
+  } finally {
+    resetTabSessions();
+    await turn;
+    backend.restore();
+    browser.restore();
+  }
+});
+
+test('file-tool approval cannot transfer to a navigated or unverifiable document', async (t) => {
+  for (const change of ['same-origin-reload', 'cross-origin', 'missing'] as const) {
+    await t.test(change, async (t) => {
+      resetTabSessions();
+      const browser = installTestChrome();
+      const backend = installBackend([{ functionCalls: [{ name: '_0_book_table', args: { notes: 'private' } }] }]);
+      let frame = await chrome.webNavigation.getFrame({ tabId: 1, frameId: 0 });
+      t.mock.method(chrome.webNavigation, 'getFrame', async () => frame);
+      let turn: Promise<void> | undefined;
+      try {
+        tabSessions.update(1, { tools: [BOOK_TOOL] });
+        const tab = readSession(1);
+        await tab.handleAddAttachments([new File(['private'], 'notes.txt')]);
+        turn = tab.handleSendPrompt();
+        await waitFor(() => readSession(1).pendingPermission !== null, 'file consent');
+        assert.ok(frame);
+        frame = change === 'missing' ? null : {
+          ...frame,
+          documentId: 'new-document',
+          ...(change === 'cross-origin' && { url: 'https://other.example' }),
+        };
+        readSession(1).pendingPermission!.allow();
+        await turn;
+        assert.equal(executionsIn(browser).length, 0);
+        assert.match(JSON.stringify(backend.requests[1].toolResponses), /No parameters were sent/);
+      } finally {
+        resetTabSessions();
+        await turn;
+        backend.restore();
+        browser.restore();
+      }
+    });
+  }
+});
+
+test('stopping during the final target check prevents an approved file call from executing', async (t) => {
+  resetTabSessions();
+  const browser = installTestChrome();
+  const backend = installBackend([{ functionCalls: [{ name: '_0_book_table', args: { notes: 'private' } }] }]);
+  const frame = await chrome.webNavigation.getFrame({ tabId: 1, frameId: 0 });
+  let finishCheck!: (value: typeof frame) => void;
+  const checking = new Promise<typeof frame>((resolve) => { finishCheck = resolve; });
+  let checks = 0;
+  t.mock.method(chrome.webNavigation, 'getFrame', async () => ++checks === 1 ? frame : checking);
+  let turn: Promise<void> | undefined;
+  try {
+    tabSessions.update(1, { tools: [BOOK_TOOL] });
+    const tab = readSession(1);
+    await tab.handleAddAttachments([new File(['private'], 'notes.txt')]);
+    turn = tab.handleSendPrompt();
+    await waitFor(() => readSession(1).pendingPermission !== null, 'file consent');
+    readSession(1).pendingPermission!.allow();
+    await waitFor(() => checks === 2, 'target recheck');
+    tab.handleStop();
+    finishCheck(frame);
+    await turn;
+    assert.equal(executionsIn(browser).length, 0);
+  } finally {
+    finishCheck(frame);
+    resetTabSessions();
+    await turn;
+    backend.restore();
+    browser.restore();
+  }
+});
+
+test('a failed attachment submission restores the draft without deleting the backend conversation', async (t) => {
+  t.mock.method(console, 'error', () => {});
+  resetTabSessions();
+  const backend = installBackend([{ error: 'Synthetic provider failure' }, { text: 'Retry worked.' }]);
+  try {
+    const tab = readSession(1);
+    await tab.handleAddAttachments([new File(['data'], 'notes.txt')]);
+    tab.setUserPrompt('Read this');
+    await tab.handleSendPrompt();
+    assert.equal(readSession(1).userPrompt, 'Read this');
+    assert.equal(readSession(1).attachments[0].status, 'ready');
+    assert.deepEqual(backend.resets, []);
+    await tab.handleSendPrompt();
+    assert.equal(readSession(1).messages.at(-1)?.text, 'Retry worked.');
+    assert.equal(backend.requests[1].chatId, backend.requests[0].chatId);
+    assert.deepEqual(backend.requests[1].attachments, backend.requests[0].attachments);
+  } finally {
+    resetTabSessions();
+    backend.restore();
+  }
+});
+
+test('a model failure after an approved file tool does not restore the original task for accidental replay', async (t) => {
+  t.mock.method(console, 'error', () => {});
+  resetTabSessions();
+  const browser = installTestChrome();
+  const backend = installBackend([
+    { functionCalls: [{ name: '_0_book_table', args: { partySize: 2 } }] },
+    { error: 'Synthetic failure after tool execution' },
+  ]);
+  let turn: Promise<void> | undefined;
+  try {
+    tabSessions.update(1, { tools: [BOOK_TOOL] });
+    const tab = readSession(1);
+    await tab.handleAddAttachments([new File(['partySize: 2'], 'notes.txt')]);
+    tab.setUserPrompt('Book using the file');
+    turn = tab.handleSendPrompt();
+    await waitFor(() => readSession(1).pendingPermission !== null, 'file-tool consent');
+    readSession(1).pendingPermission!.allow();
+    await turn;
+    assert.equal(executionsIn(browser).length, 1);
+    assert.equal(readSession(1).messages.at(-1)?.role, 'error');
+    assert.equal(readSession(1).userPrompt, '');
+    assert.deepEqual(readSession(1).attachments, []);
+    assert.deepEqual(backend.resets, [], 'the existing file conversation is retained');
+  } finally {
+    resetTabSessions();
+    await turn;
+    backend.restore();
+    browser.restore();
+  }
+});
+
+test('empty read-only file calls run without a prompt, and a panel grant survives reset and another tab', { timeout: 10_000 }, async (t) => {
+  resetTabSessions();
+  const browser = installTestChrome();
+  const backend = installBackend([
+    { functionCalls: [{ name: '_0_book_table', args: {} }] }, { text: 'Read complete.' },
+    { functionCalls: [{ name: '_0_book_table', args: { notes: 'file data' } }] }, { text: 'Granted.' },
+    { functionCalls: [{ name: '_0_book_table', args: { partySize: 2 } }] }, { text: 'New chat complete.' },
+    { functionCalls: [{ name: '_0_book_table', args: { partySize: 3 } }] }, { text: 'Other tab complete.' },
+    { functionCalls: [{ name: '_0_book_table', args: { partySize: 4 } }] }, { text: 'Other site denied.' },
+  ]);
+  const getFrame = chrome.webNavigation.getFrame;
+  t.mock.method(chrome.webNavigation, 'getFrame', async (details: chrome.webNavigation.GetFrameDetails) => {
+    const frame = await getFrame(details);
+    return frame && { ...frame, url: details.tabId === 3 ? 'https://other.example' : 'https://shared.example' };
+  });
+  let turn: Promise<void> | undefined;
+  try {
+    tabSessions.update(1, { tools: [{ ...BOOK_TOOL, readOnlyHint: true }] });
+    const tab = readSession(1, { sensitiveActionAlerts: true });
+    await tab.handleAddAttachments([new File(['file data'], 'notes.txt')]);
+    turn = tab.handleSendPrompt();
+    await waitFor(() => executionsIn(browser).length > 0 || readSession(1).pendingPermission !== null, 'empty call decision');
+    assert.equal(readSession(1).pendingPermission, null);
+    await turn;
+    tab.setUserPrompt('Use the file data');
+    turn = tab.handleSendPrompt();
+    await waitFor(() => readSession(1).pendingPermission !== null, 'call with parameters');
+    assert.ok(readSession(1).pendingPermission?.allowUntilClose);
+    readSession(1).pendingPermission!.allowUntilClose!();
+    await turn;
+    tab.handleReset();
+    assert.equal(isToolAllowedForPanel('https://shared.example', BOOK_TOOL.name), true);
+    for (const tabId of [1, 2]) {
+      tabSessions.update(tabId, { tools: [{ ...BOOK_TOOL, readOnlyHint: false }] });
+      const next = readSession(tabId, { sensitiveActionAlerts: true });
+      next.setUserPrompt('Use the remembered tool');
+      const before = executionsIn(browser).length;
+      turn = next.handleSendPrompt();
+      await waitFor(() => executionsIn(browser).length > before || readSession(tabId).pendingPermission !== null, 'remembered permission');
+      assert.equal(readSession(tabId).pendingPermission, null);
+      await turn;
+    }
+    assert.equal(executionsIn(browser).length, 4);
+    tabSessions.update(3, { tools: [BOOK_TOOL] });
+    const otherSite = readSession(3);
+    otherSite.setUserPrompt('Same name on another site');
+    turn = otherSite.handleSendPrompt();
+    await waitFor(() => readSession(3).pendingPermission !== null, 'other site permission');
+    readSession(3).pendingPermission!.deny();
+    await turn;
+    assert.equal(executionsIn(browser).length, 4);
+  } finally {
+    resetTabSessions();
+    await turn;
+    backend.restore();
+    browser.restore();
+  }
+});
+
+test('image previews remain alive while any draft or message owns them, then release on reset or tab close', async (t) => {
+  resetTabSessions();
+  const image = await makeImage();
+  const revoked: string[] = [];
+  const revoke = URL.revokeObjectURL;
+  t.mock.method(URL, 'revokeObjectURL', (url: string) => { revoked.push(url); revoke(url); });
+  const url = URL.createObjectURL(new Blob([Buffer.from(image.data, 'base64')], { type: image.mediaType }));
+  const summary = { id: 'preview-1', name: image.name, size: 100, kind: 'image' as const, preview: { url, width: 8, height: 4 } };
+  const draft = { ...summary, status: 'ready' as const, attachment: image };
+  try {
+    tabSessions.update(1, { attachments: [draft] });
+    tabSessions.update(1, { attachments: [], messages: [{ id: 1, role: 'user', text: '', attachments: [summary] }] });
+    assert.deepEqual(revoked, [], 'sending transfers ownership to the user message');
+    tabSessions.update(1, { attachments: [draft] });
+    assert.equal(tabSessions.imageBytes(1), 100, 'a retried draft does not duplicate its preview allocation');
+    tabSessions.update(1, { attachments: [] });
+    assert.deepEqual(revoked, [], 'the message still owns the URL after removing the retry draft');
+    tabSessions.resetChat(1, { onDevice: true });
+    assert.deepEqual(revoked, [url]);
+
+    const secondUrl = URL.createObjectURL(new Blob(['image']));
+    tabSessions.update(2, { attachments: [{ ...draft, preview: { ...summary.preview, url: secondUrl } }] });
+    tabSessions.remove(2, { onDevice: true });
+    assert.deepEqual(revoked, [url, secondUrl]);
+  } finally {
+    resetTabSessions();
+  }
+});
+
+test('selecting an image in on-device mode reports the limitation without reading or uploading it', async () => {
+  resetTabSessions();
+  const backend = installBackend([]);
+  try {
+    const tab = readSession(1, { onDeviceModel: true });
+    await tab.handleAddAttachments([new File(['not even decoded'], 'photo.png', { type: 'image/png' })]);
+    assert.match(readSession(1).attachmentError ?? '', /not supported by the on-device backend/);
+    assert.deepEqual(readSession(1).attachments, []);
+    assert.equal(backend.requests.length, 0);
+  } finally {
+    resetTabSessions();
+    backend.restore();
+  }
+});
+
+test('invalid model tool calls show an actionable error and keep image drafts without running or retrying page actions', async (t) => {
+  t.mock.method(console, 'error', () => {});
+  resetTabSessions();
+  const browser = installTestChrome();
+  const message = 'The model requested an unavailable tool or malformed tool input. These calls were not run.';
+  const backend = installBackend([() => new Response(`${JSON.stringify({ error: message, code: 'INVALID_TOOL_CALL' })}\n`, {
+    headers: { 'Content-Type': 'application/x-ndjson' },
+  })]);
+  try {
+    const image = await makeImage();
+    tabSessions.update(1, {
+      tools: [BOOK_TOOL],
+      attachments: [{ id: 'image-draft', name: image.name, size: 100, kind: 'image', status: 'ready', attachment: image }],
+    });
+    const tab = readSession(1);
+    tab.setUserPrompt('Use the image on the page');
+    await tab.handleSendPrompt();
+    assert.equal(readSession(1).messages.at(-1)?.text, message);
+    assert.equal(readSession(1).attachments[0].status, 'ready');
+    assert.equal(readSession(1).userPrompt, 'Use the image on the page');
+    assert.equal(tabSessions.getInternals(1).hasModelHistory, false);
+    assert.equal(backend.requests.length, 1, 'no automatic retry of the task');
+    assert.deepEqual(executionsIn(browser), []);
+  } finally {
+    resetTabSessions();
+    backend.restore();
+    browser.restore();
+  }
+});
 
 /** Waits until `condition` holds, or gives up so a test fails rather than hangs. */
 async function waitFor(condition: () => boolean, message: string, timeoutMs = 2000): Promise<void> {
@@ -665,6 +1143,51 @@ function runHook<T>(useHook: () => T): { result: { current: T }; cleanup: () => 
   };
 }
 
+test('only closing this panel window or unmounting it clears its panel-lifetime grants', async () => {
+  resetTabSessions();
+  const browser = installTestChrome();
+  const globals = globalThis as { window?: unknown };
+  const previousWindow = globals.window;
+  const listeners = new Set<(info: chrome.sidePanel.PanelClosedInfo) => void>();
+  Object.assign(globalThis.chrome, {
+    sidePanel: {
+      onClosed: {
+        addListener: (listener: (info: chrome.sidePanel.PanelClosedInfo) => void) => { listeners.add(listener); },
+        removeListener: (listener: (info: chrome.sidePanel.PanelClosedInfo) => void) => { listeners.delete(listener); },
+      },
+    },
+    windows: { getCurrent: async () => ({ id: 5 }) },
+  });
+  globals.window = { chrome: globalThis.chrome };
+  const hook = runHook(() => useAgentSession(1));
+  const query = { origin: 'https://shop.example', verifiedOrigin: 'https://shop.example', toolName: 'search', tabId: 1 };
+  const granted = () => isToolAllowedForPanel(query.origin, query.toolName);
+  try {
+    applyToolPermissionDecision('allowUntilClose', query);
+    assert.equal(listeners.size, 1);
+    for (const listener of listeners) listener({ windowId: 6, path: 'sidepanel/index.html' });
+    await Promise.resolve();
+    assert.equal(granted(), true, 'closing another window must not revoke this panel');
+    for (const listener of listeners) listener({ windowId: 5, path: '/sidepanel/index.html' });
+    await waitFor(() => !granted(), 'panel close to revoke grants');
+    applyToolPermissionDecision('allowUntilClose', query);
+    for (const listener of listeners) listener({ windowId: 5, path: '/another-panel.html' });
+    await Promise.resolve();
+    assert.equal(granted(), true);
+    for (const listener of listeners) listener({ windowId: 5, path: 'sidepanel/index.html' });
+    await waitFor(() => !granted(), 'relative panel path to revoke grants');
+    applyToolPermissionDecision('allowUntilClose', query);
+    hook.cleanup();
+    assert.equal(granted(), false);
+    assert.equal(listeners.size, 0);
+  } finally {
+    if (listeners.size) hook.cleanup();
+    globals.window = previousWindow;
+    resetTabSessions();
+    browser.restore();
+  }
+});
+
 test('useActiveTabTools preserves tools on status messages and ignores action messages', () => {
   resetTabSessions();
   const listeners: Array<(message: unknown, sender?: unknown) => void> = [];
@@ -1143,6 +1666,7 @@ function installOnDeviceModel(script: Array<ModelReply | Error>, failOnCreate?: 
         return Object.assign(new EventTarget(), {
           contextUsage: 0,
           contextWindow: 1000,
+          measureContextUsage: async () => 10,
           destroy: () => {},
           promptStreaming: (input: unknown) => {
             inputs.push(input);

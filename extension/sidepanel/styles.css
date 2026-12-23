@@ -1000,6 +1000,133 @@ main {
   font-style: italic;
 }
 
+.attachment-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+  max-height: 180px;
+  overflow-y: auto;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.attachment {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px;
+  border: 1px solid var(--color-outline);
+  border-radius: 8px;
+  background: var(--color-surface-container);
+}
+
+.attachment__details {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+}
+
+.attachment__thumbnail {
+  flex-shrink: 0;
+  width: 50px;
+  height: 50px;
+  padding: 0;
+  border: 1px solid var(--color-outline);
+  border-radius: 6px;
+  background: var(--color-surface);
+  cursor: pointer;
+  overflow: hidden;
+}
+
+.attachment__thumbnail img {
+  display: block;
+  object-fit: contain;
+}
+
+.attachment__thumbnail:focus-visible {
+  outline: 2px solid var(--color-primary);
+}
+
+.attachment-preview {
+  box-sizing: border-box;
+  max-width: calc(100vw - 24px);
+  max-height: calc(100vh - 24px);
+  padding: 16px;
+  border: 1px solid var(--color-outline);
+  border-radius: 12px;
+  color: var(--color-on-surface);
+  background: var(--color-surface);
+  overflow-wrap: anywhere;
+}
+
+.attachment-preview::backdrop {
+  background: rgba(0, 0, 0, 0.5);
+}
+
+.attachment-preview img {
+  display: block;
+  max-width: 100%;
+  max-height: 65vh;
+  object-fit: contain;
+  margin: 12px auto 0;
+}
+
+.attachment-preview__close {
+  float: right;
+  display: flex;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  padding: 4px;
+  cursor: pointer;
+}
+
+.attachment__name {
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.attachment__status,
+.attachment-notice {
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--color-on-surface-variant);
+}
+
+.attachment-notice,
+.attachment__error {
+  margin: 0;
+}
+
+.attachment__error {
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--color-error);
+}
+
+.attachment__remove {
+  display: flex;
+  flex-shrink: 0;
+  padding: 4px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--color-on-surface-variant);
+  cursor: pointer;
+}
+
+.attachment__remove:focus-visible {
+  outline: 2px solid var(--color-primary);
+}
+
+.user-bubble .attachment-list {
+  margin-top: 6px;
+}
+
 /* Toolbar & Action Button */
 .toolbar {
   display: flex;
@@ -1036,6 +1163,11 @@ main {
 .toolbar__settings-btn:focus-visible {
   outline: 2px solid var(--color-primary);
   outline-offset: 1px;
+}
+
+.toolbar button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .button-ui {
@@ -1622,6 +1754,37 @@ main {
   padding-bottom: 2px;
 }
 
+.tool-permission-card__call-details {
+  width: 100%;
+  min-width: 0;
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.tool-permission-card__target {
+  display: flex;
+  flex-direction: column;
+  margin: 0 0 8px;
+  overflow-wrap: anywhere;
+}
+
+.tool-permission-card__parameters {
+  max-height: 180px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  padding: 8px;
+  margin: 4px 0 0;
+  border-radius: 8px;
+  background: var(--color-surface-container);
+  font-size: 11px;
+  line-height: 16px;
+}
+
+.tool-permission-card__parameters:focus-visible {
+  outline: 2px solid var(--color-primary);
+}
+
 .tool-permission-card__btn {
   flex: 1;
   height: 36px;
@@ -1653,7 +1816,8 @@ main {
 }
 
 /* The lesser-used choice, so it sits below the pair and is drawn more quietly. */
-.tool-permission-card__btn--always {
+.tool-permission-card__btn--always,
+.tool-permission-card__btn--until-close {
   width: 100%;
   flex: none;
   min-height: 32px;
@@ -1666,12 +1830,22 @@ main {
   margin-top: -6px;
 }
 
-.tool-permission-card__btn--always:hover {
+.tool-permission-card__btn--always:hover,
+.tool-permission-card__btn--until-close:hover {
   background-color: var(--color-surface-container);
 }
 
-.tool-permission-card__btn--always:active {
+.tool-permission-card__btn--always:active,
+.tool-permission-card__btn--until-close:active {
   background-color: var(--color-outline);
+}
+
+.tool-permission-card__grant-note {
+  margin: 0;
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--color-on-surface-variant);
+  overflow-wrap: anywhere;
 }
 
 /* --------------------------------------------------------------------------

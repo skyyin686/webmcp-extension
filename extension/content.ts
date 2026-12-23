@@ -18,6 +18,7 @@ interface ContentMessage {
   name?: string;
   inputArgs?: Record<string, unknown>;
   fromOrigins?: string[];
+  privateContent?: boolean;
 }
 
 /**
@@ -30,7 +31,7 @@ interface ToolErrorReply {
 }
 
 chrome.runtime.onMessage.addListener((message: ContentMessage, _sender, reply) => {
-  const { action, name, inputArgs, fromOrigins = [] } = message;
+  const { action, name, inputArgs, fromOrigins = [], privateContent = false } = message;
   const modelContext = document.modelContext;
   if (!modelContext) {
     chrome.runtime.sendMessage({ message: WEBMCP_DISABLED_MESSAGE });
@@ -45,7 +46,9 @@ chrome.runtime.onMessage.addListener((message: ContentMessage, _sender, reply) =
       modelContext.ontoolchange = () => debouncedListTools(modelContext, fromOrigins);
     }
     if (action === 'EXECUTE_TOOL' && name) {
-      console.debug(`[WebMCP] Execute tool "${name}" with ${JSON.stringify(inputArgs)} in ${window.location.href}`);
+      console.debug(privateContent
+        ? '[WebMCP] Execute tool (details omitted for attachment chat).'
+        : `[WebMCP] Execute tool "${name}" with ${JSON.stringify(inputArgs)} in ${window.location.href}`);
       void (async () => {
         try {
           reply(await executeTool(modelContext, name, inputArgs));
@@ -59,11 +62,13 @@ chrome.runtime.onMessage.addListener((message: ContentMessage, _sender, reply) =
       return true;
     }
     if (action === 'GET_CROSS_DOCUMENT_SCRIPT_TOOL_RESULT') {
-      console.debug(`[WebMCP] Get cross document script tool result in ${window.location.href}`);
+      console.debug(privateContent
+        ? '[WebMCP] Get cross document script tool result (details omitted for attachment chat).'
+        : `[WebMCP] Get cross document script tool result in ${window.location.href}`);
       reply(document.querySelector('script[type="application/ld+json"]')?.textContent);
     }
   } catch (error) {
-    console.debug('[WebMCP] Content script error:', error);
+    console.debug('[WebMCP] Content script error:', privateContent ? '[redacted: attachment chat]' : error);
   }
 });
 

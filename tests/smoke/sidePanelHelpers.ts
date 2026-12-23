@@ -44,6 +44,7 @@ export const SELECTORS = {
   permissionAllow: '.tool-permission-card__btn--allow',
   permissionDeny: '.tool-permission-card__btn--deny',
   permissionAlwaysAllow: '.tool-permission-card__btn--always',
+  permissionUntilClose: '.tool-permission-card__btn--until-close',
   settingsButton: 'button[aria-label="Settings"]',
   closeSettingsButton: 'button[aria-label="Close settings"]',
   sensitiveAlertsSwitch: '[role="switch"][aria-label="Sensitive action alerts"]',
@@ -230,6 +231,35 @@ export async function scrollToAsUser(sidebar: Page, selector: string): Promise<R
       bottom: rect.bottom,
       viewportHeight: window.innerHeight,
     };
+  });
+}
+
+/** Exercises Chrome's actual close event while the test's side-panel document remains inspectable. */
+export async function closeSidePanelForTest(sidebar: Page): Promise<chrome.sidePanel.PanelClosedInfo> {
+  return sidebar.evaluate(async () => {
+    const { id: windowId } = await chrome.windows.getCurrent();
+    if (windowId === undefined) throw new Error('Panel window is missing.');
+    await chrome.sidePanel.open({ windowId });
+    return new Promise<chrome.sidePanel.PanelClosedInfo>((resolve, reject) => {
+      const cleanup = () => {
+        clearTimeout(timer);
+        chrome.sidePanel.onClosed.removeListener(onClosed);
+      };
+      const onClosed = (info: chrome.sidePanel.PanelClosedInfo) => {
+        if (info.windowId !== windowId) return;
+        cleanup();
+        resolve(info);
+      };
+      const timer = setTimeout(() => {
+        cleanup();
+        reject(new Error('Chrome did not report the side panel closing.'));
+      }, 5_000);
+      chrome.sidePanel.onClosed.addListener(onClosed);
+      void chrome.sidePanel.close({ windowId }).catch((error: unknown) => {
+        cleanup();
+        reject(error);
+      });
+    });
   });
 }
 

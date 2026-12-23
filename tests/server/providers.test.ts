@@ -5,8 +5,11 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { generateText } from 'ai';
 
 import { describeModel, loadProviders, parseModelSpec } from '../../server/providers.ts';
+import { appendTurnMessages } from '../../server/tools.ts';
+import { makeImage } from '../imageFixtures.js';
 
 /**
  * Every name the loader looks for. A key left in the developer's own shell
@@ -23,6 +26,7 @@ const ENV_NAMES = [
   'ANTHROPIC_BASE_URL',
   'OLLAMA_HOST',
   'MODEL',
+  'WEBMCP_IMAGE_INPUT',
 ];
 
 /** Loads a configuration from `env` alone, with the shell out of the picture. */
@@ -129,6 +133,59 @@ test('loadProviders falls back to Gemini when .env names no model, or auto-selec
 
 test('loadProviders reads the AI SDK key name for Google too', () => {
   assert.deepEqual(load({ GOOGLE_GENERATIVE_AI_API_KEY: 'g-test' }).configured, ['google']);
+});
+
+test('image capability is explicit for unknown models and gateways instead of guessed from the provider', () => {
+  assert.equal(load({ OPENAI_API_KEY: 'test', MODEL: 'openai:gpt-4o' }).imageInput, true);
+  assert.equal(load({ GEMINI_API_KEY: 'test' }).imageInput, true);
+  assert.equal(load({ ANTHROPIC_API_KEY: 'test' }).imageInput, true);
+  assert.equal(load({ OPENAI_API_KEY: 'test', MODEL: 'openai:text-only' }).imageInput, false);
+  assert.equal(load({ OPENAI_API_KEY: 'test', MODEL: 'openai:gpt-4o', OPENAI_BASE_URL: 'http://localhost:4000/v1' }).imageInput, false);
+  assert.equal(load({ MODEL: 'ollama:vision-model', WEBMCP_IMAGE_INPUT: '1' }).imageInput, true);
+  assert.equal(load({ OPENAI_API_KEY: 'test', MODEL: 'openai:gpt-4o', WEBMCP_IMAGE_INPUT: '0' }).imageInput, false);
+  const invalid = load({ OPENAI_API_KEY: 'test', WEBMCP_IMAGE_INPUT: 'maybe' });
+  assert.equal(invalid.imageInput, false);
+  assert.match(invalid.imageInputProblem ?? '', /must be 0 or 1/);
+  assert.ok(invalid.model, 'an image setting must not break ordinary text chat');
+});
+
+test('default vision adapters send native image inputs to OpenAI, Google and Anthropic', async () => {
+  const image = await makeImage();
+  const originalFetch = globalThis.fetch;
+  const configurations: Array<Record<string, string>> = [
+    { MODEL: 'openai:gpt-4o', OPENAI_API_KEY: 'test' },
+    { MODEL: 'google:gemini-3.6-flash', GEMINI_API_KEY: 'test' },
+    { MODEL: 'anthropic:claude-sonnet-4-5', ANTHROPIC_API_KEY: 'test' },
+  ];
+  try {
+    for (const env of configurations) {
+      let payload = '';
+      globalThis.fetch = async (_url, init) => {
+        payload = String(init?.body ?? '');
+        return new Response('{"error":{"message":"Synthetic provider failure after capturing the image input."}}', {
+          status: 400, headers: { 'Content-Type': 'application/json' },
+        });
+      };
+      const config = load(env);
+      assert.ok(config.model);
+      await assert.rejects(generateText({
+        model: config.model, messages: appendTurnMessages([], { attachments: [image] }), maxRetries: 0,
+      }), 'the synthetic provider deliberately stops after capturing the request');
+      const body = JSON.parse(payload);
+      if (config.spec?.providerId === 'openai') {
+        const part = body.messages[0].content.find((part: { type: string }) => part.type === 'image_url');
+        assert.deepEqual(part.image_url, { url: `data:image/png;base64,${image.data}` });
+      } else if (config.spec?.providerId === 'google') {
+        const part = body.contents[0].parts.find((part: { inlineData?: unknown }) => part.inlineData);
+        assert.deepEqual(part.inlineData, { mimeType: 'image/png', data: image.data });
+      } else {
+        const part = body.messages[0].content.find((part: { type: string }) => part.type === 'image');
+        assert.deepEqual(part.source, { type: 'base64', media_type: 'image/png', data: image.data });
+      }
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });
 
 test('loadProviders ignores key names the README does not document', () => {

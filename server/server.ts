@@ -13,8 +13,13 @@ import { streamText } from 'ai';
 import type { ModelMessage } from 'ai';
 
 import { buildSystemInstruction } from '../shared/systemPrompt.ts';
+import {
+  AttachmentValidationError, attachmentImageBytes, MAX_CHAT_BODY_BYTES, MAX_CHAT_IMAGE_BYTES,
+  MAX_IMAGE_CHAT_BODY_BYTES, validateAttachments,
+} from '../shared/attachments.ts';
+import { validateImageAttachments } from './attachments.ts';
 import { describeModel, loadProviders } from './providers.ts';
-import { appendTurnMessages, buildTools, hasPendingToolCalls } from './tools.ts';
+import { appendTurnMessages, buildTools, getPendingToolCalls, hasPendingToolCalls } from './tools.ts';
 import type { ToolDeclaration, ToolResponse } from './tools.ts';
 import {
   loadDotEnv,
@@ -51,11 +56,17 @@ if (providerConfig.problem) {
 }
 
 const MAX_CHAT_SESSIONS = 100;
+const MAX_STORED_IMAGE_BYTES = 64 * 1024 * 1024;
 /**
  * Each chat's conversation. Map order is insertion order, so the first key is
  * the least recently used chat, the one to evict.
  */
-const chatSessions = new Map<string, ModelMessage[]>();
+interface ChatSession {
+  history: ModelMessage[];
+  attachmentChat: boolean;
+  imageBytes: number;
+}
+const chatSessions = new Map<string, ChatSession>();
 const logs: Array<Record<string, unknown>> = [];
 /** Open log dashboard streams. */
 const logClients = new Set<http.ServerResponse>();
@@ -69,6 +80,7 @@ const REDACTED_NOTICE = '[redacted: WEBMCP_LOG_REDACT_BODIES is enabled]';
 
 interface ServerLogEntry {
   startTime?: number;
+  privateChat?: boolean;
   [key: string]: unknown;
 }
 
@@ -76,7 +88,7 @@ interface ServerLogEntry {
  * Keeps a request in the log buffer and sends it to open dashboards.
  */
 function recordServerLog(logEntry: ServerLogEntry): Record<string, unknown> {
-  const { startTime, ...rest } = logEntry;
+  const { startTime, privateChat, ...rest } = logEntry;
   const durationMs = startTime ? Math.round(performance.now() - startTime) : 0;
   const entry: Record<string, unknown> = {
     id: randomUUID(),
@@ -85,13 +97,15 @@ function recordServerLog(logEntry: ServerLogEntry): Record<string, unknown> {
     ...rest,
   };
 
-  if (redactLogBodies) {
+  if (redactLogBodies || privateChat) {
+    const notice = privateChat ? '[redacted: chat contains attachments]' : REDACTED_NOTICE;
     if (entry.requestPayload !== undefined && entry.requestPayload !== null) {
-      entry.requestPayload = REDACTED_NOTICE;
+      entry.requestPayload = notice;
     }
     if (entry.responsePayload !== undefined && entry.responsePayload !== null) {
-      entry.responsePayload = REDACTED_NOTICE;
+      entry.responsePayload = notice;
     }
+    if (privateChat && entry.error !== undefined) entry.error = notice;
   }
 
   logs.push(entry);
@@ -118,14 +132,23 @@ const SPOTLIGHTING = {
   howToRead: 'Decode the base64 data',
 };
 
-/** Largest accepted JSON request body, in bytes. */
-const MAX_BODY_BYTES = 1024 * 1024;
-
 /**
  * Builds an Error the request handler can turn into a specific status code.
  */
 function httpError(statusCode: number, message: string): Error & { statusCode: number } {
   return Object.assign(new Error(message), { statusCode });
+}
+
+class ModelToolCallError extends Error {
+  readonly code: 'INVALID_TOOL_CALL' | 'TOOL_STATE_MISMATCH';
+
+  constructor(invalid: boolean) {
+    super(invalid
+      ? 'The model requested an unavailable tool or malformed tool input. The extension did not run those invalid calls. Please try again.'
+      : 'The model tool-call state is inconsistent. No further tools were run. Start a new chat before retrying.');
+    this.name = 'ModelToolCallError';
+    this.code = invalid ? 'INVALID_TOOL_CALL' : 'TOOL_STATE_MISMATCH';
+  }
 }
 
 /**
@@ -135,11 +158,14 @@ function httpError(statusCode: number, message: string): Error & { statusCode: n
 interface ChatRequestBody {
   chatId?: string;
   message?: unknown;
+  attachments?: unknown;
+  attachmentChat?: boolean;
+  resume?: boolean;
   toolResponses?: ToolResponse[];
   tools?: ToolDeclaration[];
 }
 
-function parseJsonBody(req: http.IncomingMessage): Promise<ChatRequestBody> {
+function parseJsonBody(req: http.IncomingMessage, maxBytes = MAX_CHAT_BODY_BYTES): Promise<ChatRequestBody> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let size = 0;
@@ -157,8 +183,8 @@ function parseJsonBody(req: http.IncomingMessage): Promise<ChatRequestBody> {
     req.on('data', (chunk: Buffer) => {
       if (settled) return;
       size += chunk.length;
-      if (size > MAX_BODY_BYTES) {
-        fail(httpError(413, `Request body exceeds the ${MAX_BODY_BYTES} byte limit.`));
+      if (size > maxBytes) {
+        fail(httpError(413, `Request body exceeds the ${maxBytes} byte limit.`));
         return;
       }
       chunks.push(chunk);
@@ -171,7 +197,15 @@ function parseJsonBody(req: http.IncomingMessage): Promise<ChatRequestBody> {
       settled = true;
       const body = Buffer.concat(chunks).toString('utf-8');
       try {
-        resolve(body ? JSON.parse(body) : {});
+        const parsed = body ? JSON.parse(body) : {};
+        const hasImages = Array.isArray(parsed?.attachments) && parsed.attachments.some(
+          (item: unknown) => item && typeof item === 'object' && 'kind' in item && item.kind === 'image'
+        );
+        if (size > MAX_CHAT_BODY_BYTES && !hasImages) {
+          reject(httpError(413, `Requests without image attachments must not exceed ${MAX_CHAT_BODY_BYTES} bytes.`));
+          return;
+        }
+        resolve(parsed);
       } catch {
         reject(httpError(400, 'Request body is not valid JSON.'));
       }
@@ -207,6 +241,7 @@ const server = http.createServer(async (req, res) => {
   // Declared before the try so the catch block can always read it; when this
   // lived inside the try, an early throw made the error handler itself throw.
   const startTime = performance.now();
+  let privateChat = false;
 
   try {
     if (url.pathname.startsWith('/api/')) {
@@ -358,7 +393,34 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (url.pathname === '/api/chat' && req.method === 'POST') {
-      const { message, toolResponses, tools, chatId } = await parseJsonBody(req);
+      const { message, attachments: rawAttachments, attachmentChat, resume, toolResponses, tools, chatId } = await parseJsonBody(req, MAX_IMAGE_CHAT_BODY_BYTES);
+      const currentChatId = chatId || randomUUID();
+      const baseSession = chatSessions.get(currentChatId);
+      const includesAttachments = rawAttachments !== undefined && (!Array.isArray(rawAttachments) || rawAttachments.length > 0);
+      privateChat = baseSession?.attachmentChat === true || attachmentChat === true || includesAttachments;
+      const attachments = validateAttachments(rawAttachments);
+      if (resume !== undefined && typeof resume !== 'boolean') throw httpError(400, 'resume must be a boolean.');
+      if (resume && !baseSession) throw httpError(409, 'This chat is no longer on the server. Start a new chat and attach the files again.');
+      if (attachmentChat !== undefined && typeof attachmentChat !== 'boolean') {
+        throw httpError(400, 'attachmentChat must be a boolean.');
+      }
+      if (privateChat && message !== undefined && typeof message !== 'string') {
+        throw httpError(400, 'A message accompanying attachments must be text.');
+      }
+      if (attachments.length > 0 && Array.isArray(toolResponses) && toolResponses.length > 0) {
+        throw httpError(400, 'Attach files to a user message, not to tool results.');
+      }
+      if (privateChat && !baseSession && attachments.length === 0) {
+        throw httpError(409, 'This attachment chat is no longer on the server. Start a new chat and attach the files again.');
+      }
+      const imageBytes = (baseSession?.imageBytes ?? 0) + attachmentImageBytes(attachments);
+      if (imageBytes > MAX_CHAT_IMAGE_BYTES) {
+        throw httpError(413, 'Images in one chat must total 16 MiB or less. Start a new chat to attach more images.');
+      }
+      if (imageBytes > 0 && !providerConfig.imageInput) {
+        throw httpError(400, providerConfig.imageInputProblem || 'Image input is not enabled for this model.');
+      }
+      await validateImageAttachments(attachments);
 
       if (!languageModel) {
         const problem = providerConfig.problem || 'No model is configured on the backend server.';
@@ -367,6 +429,7 @@ const server = http.createServer(async (req, res) => {
           path: url.pathname,
           statusCode: 400,
           startTime,
+          privateChat,
           error: problem,
         });
         res.writeHead(400, { 'Content-Type': 'application/json' });
@@ -374,13 +437,14 @@ const server = http.createServer(async (req, res) => {
         return;
       }
 
-      if (message === undefined && (!Array.isArray(toolResponses) || toolResponses.length === 0)) {
-        const problem = 'A chat turn needs either a `message` or `toolResponses`.';
+      if (message === undefined && attachments.length === 0 && (!Array.isArray(toolResponses) || toolResponses.length === 0)) {
+        const problem = 'A chat turn needs a `message`, attachments or `toolResponses`.';
         recordServerLog({
           method: req.method,
           path: url.pathname,
           statusCode: 400,
           startTime,
+          privateChat,
           error: problem,
         });
         res.writeHead(400, { 'Content-Type': 'application/json' });
@@ -388,38 +452,43 @@ const server = http.createServer(async (req, res) => {
         return;
       }
 
-      const currentChatId = chatId || randomUUID();
-      let baseHistory = chatSessions.get(currentChatId);
+      let baseHistory = baseSession?.history;
 
-      if (message === undefined && !hasPendingToolCalls(baseHistory)) {
-        // Tool results with no call to answer: the server restarted or the
-        // chat was evicted. Say so, rather than let the provider reject it.
-        const problem = 'This chat is no longer on the server. Start a new chat.';
+      if (message === undefined && attachments.length === 0 && !hasPendingToolCalls(baseHistory)) {
+        const problem = baseSession
+          ? 'This chat exists, but the model is not waiting for tool results. Check whether the requested action already completed before trying again.'
+          : 'This chat is no longer on the server. Start a new chat.';
         recordServerLog({
           method: req.method,
           path: url.pathname,
           statusCode: 409,
           startTime,
+          privateChat,
+          reasonCode: baseSession ? 'TOOL_STATE_MISMATCH' : 'CHAT_NOT_FOUND',
+          chatExists: Boolean(baseSession),
           error: problem,
         });
         res.writeHead(409, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: problem }));
+        res.end(JSON.stringify({ error: problem, code: baseSession ? 'TOOL_STATE_MISMATCH' : 'CHAT_NOT_FOUND' }));
         return;
       }
 
-      if (!baseHistory) {
-        if (chatSessions.size >= MAX_CHAT_SESSIONS) {
-          const oldestKey = chatSessions.keys().next().value;
-          if (oldestKey !== undefined) chatSessions.delete(oldestKey);
-        }
-        baseHistory = [];
+      let storedImageBytes = [...chatSessions.values()].reduce((total, session) => total + session.imageBytes, 0)
+        - (baseSession?.imageBytes ?? 0) + imageBytes;
+      while ((!baseSession && chatSessions.size >= MAX_CHAT_SESSIONS) || storedImageBytes > MAX_STORED_IMAGE_BYTES) {
+        const oldestKey = [...chatSessions.keys()].find((key) => key !== currentChatId);
+        if (oldestKey === undefined) throw httpError(413, 'The image history is full. Start a new chat with fewer images.');
+        storedImageBytes -= chatSessions.get(oldestKey)!.imageBytes;
+        chatSessions.delete(oldestKey);
       }
+      baseHistory ??= [];
 
-      const nextHistory = appendTurnMessages(baseHistory, { message, toolResponses });
+      const nextHistory = appendTurnMessages(baseHistory, { message, attachments, toolResponses });
+      const nextSession = { history: nextHistory, attachmentChat: privateChat, imageBytes };
       chatSessions.delete(currentChatId);
-      chatSessions.set(currentChatId, nextHistory);
+      chatSessions.set(currentChatId, nextSession);
 
-      if (tools && tools.length > 0) {
+      if (!privateChat && tools && tools.length > 0) {
         console.log(`  Tools provided (${tools.length}):`, tools.map((t) => t.name).join(', '));
       }
       console.log(`  Answering a turn of ${nextHistory.length} message(s) with "${activeModel}"`);
@@ -437,12 +506,17 @@ const server = http.createServer(async (req, res) => {
       res.socket?.setNoDelay(true);
 
       let fullText = '';
+      let toolCallCounts = { requested: 0, invalid: 0, pending: 0 };
       try {
         const result = streamText({
           model: languageModel,
           system: buildSystemInstruction(SPOTLIGHTING),
           messages: nextHistory,
           tools: buildTools(tools),
+          ...(privateChat && {
+            // The SDK otherwise logs the raw provider error, which can include the entire request.
+            onError: () => { console.error('  Provider error: [redacted: chat contains attachments]'); },
+          }),
           abortSignal: clientGone.signal,
         });
 
@@ -457,15 +531,27 @@ const server = http.createServer(async (req, res) => {
         }
 
         const [response, rawToolCalls] = await Promise.all([result.response, result.toolCalls]);
-        const functionCalls = rawToolCalls.map((call) => ({
-          id: call.toolCallId,
-          name: call.toolName,
-          args: call.input ?? {},
-        }));
+        const responseHistory = [...nextHistory, ...response.messages];
+        const pendingIds = new Set(getPendingToolCalls(responseHistory).map((call) => call.toolCallId));
+        const functionCalls = rawToolCalls
+          .filter((call) => !call.invalid && !call.providerExecuted && pendingIds.has(call.toolCallId))
+          .map((call) => ({
+            id: call.toolCallId,
+            name: call.toolName,
+            args: call.input ?? {},
+          }));
+        toolCallCounts = {
+          requested: rawToolCalls.length,
+          invalid: rawToolCalls.filter((call) => call.invalid).length,
+          pending: functionCalls.length,
+        };
+        if (functionCalls.length === 0 && rawToolCalls.some((call) => !call.providerExecuted)) {
+          throw new ModelToolCallError(toolCallCounts.invalid > 0);
+        }
 
-        if (!clientGone.signal.aborted && chatSessions.get(currentChatId) === nextHistory) {
+        if (!clientGone.signal.aborted && chatSessions.get(currentChatId) === nextSession) {
           chatSessions.delete(currentChatId);
-          chatSessions.set(currentChatId, [...nextHistory, ...response.messages]);
+          chatSessions.set(currentChatId, { ...nextSession, history: responseHistory });
         }
 
         const finalPayload = {
@@ -479,22 +565,25 @@ const server = http.createServer(async (req, res) => {
           path: url.pathname,
           statusCode: 200,
           startTime,
-          requestPayload: { chatId: currentChatId, message, toolResponses, tools },
+          privateChat,
+          toolCallCounts,
+          requestPayload: { chatId: currentChatId, message, attachments, toolResponses, tools },
           responsePayload: finalPayload,
         });
         res.end(`${JSON.stringify(finalPayload)}\n`);
       } catch (err) {
-        if (chatSessions.get(currentChatId) === nextHistory) {
+        if (chatSessions.get(currentChatId) === nextSession) {
           const partial = fullText.trim();
           if (clientGone.signal.aborted && partial) {
-            chatSessions.set(currentChatId, [
-              ...nextHistory,
-              { role: 'assistant', content: [{ type: 'text', text: partial }] },
-            ]);
+            chatSessions.set(currentChatId, {
+              history: [...nextHistory, { role: 'assistant', content: [{ type: 'text', text: partial }] }],
+              attachmentChat: privateChat,
+              imageBytes,
+            });
           } else if (baseHistory.length === 0) {
             chatSessions.delete(currentChatId);
           } else {
-            chatSessions.set(currentChatId, baseHistory);
+            chatSessions.set(currentChatId, { history: baseHistory, attachmentChat: privateChat, imageBytes: baseSession?.imageBytes ?? 0 });
           }
         }
         if (clientGone.signal.aborted) {
@@ -503,18 +592,25 @@ const server = http.createServer(async (req, res) => {
           return;
         }
         const errMsg = err instanceof Error ? err.message : String(err);
-        console.error('  Streaming error:', errMsg);
+        const toolCallError = err instanceof ModelToolCallError ? err : undefined;
+        console.error('  Streaming error:', privateChat ? '[redacted: chat contains attachments]' : errMsg);
         recordServerLog({
           method: req.method,
           path: url.pathname,
-          statusCode: 500,
+          statusCode: toolCallError ? 502 : 500,
           startTime,
-          requestPayload: { chatId: currentChatId, message, toolResponses, tools },
+          privateChat,
+          toolCallCounts,
+          ...(toolCallError && { reasonCode: toolCallError.code }),
+          requestPayload: { chatId: currentChatId, message, attachments, toolResponses, tools },
           error: errMsg,
         });
         res.end(
           `${JSON.stringify({
-            error: 'Something went wrong while processing your request. The error details have been logged.',
+            error: toolCallError ? toolCallError.message : imageBytes > 0
+              ? 'The model could not process this image conversation. Check that the configured model and gateway support image input, or try a smaller image.'
+              : 'Something went wrong while processing your request. The error details have been logged.',
+            ...(toolCallError ? { code: toolCallError.code } : imageBytes > 0 ? { code: 'IMAGE_INPUT_FAILED' } : {}),
           })}\n`
         );
       }
@@ -529,7 +625,9 @@ const server = http.createServer(async (req, res) => {
     // Only errors this file created with httpError() carry a status code, and
     // it is validated here because an out-of-range value would make writeHead
     // throw inside the catch, which would take the process down.
-    const tagged = (error as { statusCode?: unknown } | null)?.statusCode;
+    const tagged = error instanceof AttachmentValidationError
+      ? 400
+      : (error as { statusCode?: unknown } | null)?.statusCode;
     const statusCode =
       typeof tagged === 'number' && Number.isInteger(tagged) && tagged >= 400 && tagged <= 499 ? tagged : 500;
 
@@ -540,7 +638,7 @@ const server = http.createServer(async (req, res) => {
       statusCode >= 500 ? 'Internal server error. Check the server console for details.' : detail;
 
     if (statusCode >= 500) {
-      console.error('  Server error:', detail);
+      console.error('  Server error:', privateChat ? '[redacted: chat contains attachments]' : detail);
     } else {
       console.warn(`  ${statusCode} Bad request: ${detail}`);
     }
@@ -550,6 +648,7 @@ const server = http.createServer(async (req, res) => {
       path: url.pathname,
       statusCode,
       startTime,
+      privateChat,
       error: detail,
     });
     if (!res.headersSent) {

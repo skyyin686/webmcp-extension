@@ -36,9 +36,9 @@ function host(): HTMLElement {
 }
 
 /** Renders `chunks` into a fresh element and returns it, complete. */
-async function render(chunks: string[]): Promise<HTMLElement> {
+async function render(chunks: string[], privateContent = false): Promise<HTMLElement> {
   const element = host();
-  const stream = createMarkdownStream(element);
+  const stream = createMarkdownStream(element, { privateContent });
   for (const chunk of chunks) stream.write(chunk);
   stream.end();
   await settle();
@@ -130,6 +130,29 @@ test('a link a model invents with an unsafe scheme is reported and dropped', asy
   assert.equal(warnings.length, 1, JSON.stringify(warnings));
   // Markdown ends the URL at the first `)`, so that is what was dropped.
   assert.match(String(warnings[0]), /javascript:alert\(1/);
+});
+
+test('file-chat replies hide image tokens before they reach the DOM without disabling other Markdown', async () => {
+  const chunks = ['![chart](', 'https://example.test/chart?data=private-file-sentinel', ') **Bold** [Source](https://example.test)'];
+  const privateReply = await render(chunks, true);
+  assert.equal(privateReply.querySelector('img'), null);
+  assert.match(privateReply.textContent ?? '', /Image hidden in file chat/);
+  assert.doesNotMatch(privateReply.innerHTML, /private-file-sentinel/);
+  assert.equal(privateReply.querySelector('strong')?.textContent, 'Bold');
+  assert.equal(link(privateReply).target, '_blank');
+
+  const normalReply = await render(chunks);
+  assert.match(normalReply.querySelector('img')?.getAttribute('src') ?? '', /private-file-sentinel/);
+});
+
+test('unsafe URL warnings in file chats do not include private file data', async (t) => {
+  const warnings: string[] = [];
+  t.mock.method(console, 'warn', (...args: unknown[]) => { warnings.push(args.join(' ')); });
+  const element = await render(['[Unsafe](javascript:private-file-sentinel)'], true);
+  assert.doesNotMatch(element.innerHTML, /javascript:/);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /unsafe URL.*dropped/);
+  assert.doesNotMatch(warnings[0], /private-file-sentinel/);
 });
 
 test('ending the stream closes what the last chunk left open', async () => {

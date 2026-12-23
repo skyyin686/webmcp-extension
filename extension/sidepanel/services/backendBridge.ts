@@ -169,6 +169,11 @@ export async function streamChat(
     // 409: the server no longer has this chat. Its message tells the user
     // what to do, so it is shown as it is.
     if (res.status === 409 && typeof json.error === 'string') throw new UserFacingError(json.error);
+    if ((res.status === 400 || res.status === 413) &&
+        data && typeof data === 'object' && 'attachmentChat' in data && data.attachmentChat === true &&
+        typeof json.error === 'string') {
+      throw new UserFacingError(formatErrorMessage(json.error));
+    }
     if (json.error) throw new Error(formatErrorMessage(json.error));
     if (!res.ok) throw new Error(`Request to ${endpoint} failed with HTTP ${res.status}.`);
     return json as ChatTurnResponse;
@@ -189,7 +194,9 @@ export async function streamChat(
     receivedAnyChunk = true;
     const chunk = JSON.parse(raw);
     if (chunk.error) {
-      reported = new Error(formatErrorMessage(chunk.error));
+      reported = ['IMAGE_INPUT_FAILED', 'INVALID_TOOL_CALL', 'TOOL_STATE_MISMATCH'].includes(chunk.code)
+        ? new UserFacingError(formatErrorMessage(chunk.error))
+        : new Error(formatErrorMessage(chunk.error));
       throw reported;
     }
     if (typeof chunk.delta === 'string' && chunk.delta) {

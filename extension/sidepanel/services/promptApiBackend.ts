@@ -5,6 +5,10 @@
 
 import { EasyLanguageModel } from 'easy-language-model';
 import { buildSystemInstruction } from '../../../shared/systemPrompt.ts';
+import {
+  AttachmentValidationError, formatAttachmentMessage, isImageAttachment, ON_DEVICE_IMAGE_NOTICE,
+  validateAttachments, type TextAttachment,
+} from '../../../shared/attachments.ts';
 import { DEFAULT_TOOL_ROUND_LIMITS, ToolRoundLimitError } from './toolRoundLimits.js';
 import { type ChatTurnRequest, type ChatTurnResponse, type ToolDeclaration, UserFacingError } from '../types/index.js';
 
@@ -215,6 +219,7 @@ interface OnDeviceSession {
 
 let current: OnDeviceSession | null = null;
 const conversationHistories = new Map<string, Array<{ role: string; content: unknown }>>();
+const attachmentChats = new Set<string>();
 
 /**
  * The conversation's `history`, without the turn in flight. A turn only gets
@@ -257,6 +262,7 @@ export function resetOnDeviceChat(chatId?: string): void {
       reportContextUsage();
     }
     conversationHistories.delete(chatId);
+    attachmentChats.delete(chatId);
     if (current === null && conversationHistories.size === 0) {
       fence = '';
     }
@@ -264,6 +270,7 @@ export function resetOnDeviceChat(chatId?: string): void {
   }
   retireSession({ saveHistory: false });
   conversationHistories.clear();
+  attachmentChats.clear();
   fence = '';
   reportContextUsage();
 }
@@ -521,7 +528,9 @@ async function createSession(
       );
       if (!refused) return;
       refused.outcome = { errorMessage: response.errorMessage ?? 'The call was refused.' };
-      console.warn(`[WebMCP] The on-device model's call to ${response.name} was refused: ${response.errorMessage}`);
+      console.warn(attachmentChats.has(state.id)
+        ? '[WebMCP] An on-device tool call was refused (details omitted for attachment chat).'
+        : `[WebMCP] The on-device model's call to ${response.name} was refused: ${response.errorMessage}`);
     },
     ...getWrapperOptions(),
   };
@@ -621,7 +630,8 @@ async function getSession(request: ChatTurnRequest, signal?: AbortSignal): Promi
  * win back little.
  */
 function compactIfOverflowed(state: OnDeviceSession): void {
-  if (!state.overflowed) return;
+  // Summarizing a file can discard the rows or details a later question needs.
+  if (!state.overflowed || attachmentChats.has(state.id)) return;
   state.overflowed = false;
 
   ui.onCompacting?.('Compacting the conversation…');
@@ -880,6 +890,25 @@ export async function sendOnDeviceChat(
 ): Promise<ChatTurnResponse> {
   const { signal, onText, stopOnToolCall = false } = options;
   signal?.throwIfAborted();
+  let attachments: TextAttachment[];
+  try {
+    const validated = validateAttachments(request.attachments);
+    if (validated.some(isImageAttachment)) throw new UserFacingError(ON_DEVICE_IMAGE_NOTICE);
+    attachments = validated.filter((attachment) => !isImageAttachment(attachment));
+  } catch (error) {
+    if (error instanceof AttachmentValidationError) throw new UserFacingError(error.message);
+    throw error;
+  }
+  const chatId = request.chatId || current?.id || crypto.randomUUID();
+  const attachmentChat = attachments.length > 0 || request.attachmentChat === true || attachmentChats.has(chatId);
+  if (attachmentChat) {
+    if (attachments.length > 0 && request.toolResponses) throw new UserFacingError('Attach files to a user message, not to tool results.');
+    if (attachments.length === 0 && current?.id !== chatId && !conversationHistories.has(chatId)) {
+      throw new UserFacingError('This attachment chat is no longer available. Start a new chat and attach the files again.');
+    }
+    attachmentChats.add(chatId);
+    request = { ...request, chatId };
+  }
 
   if (request.toolResponses) {
     const state = current;
@@ -907,6 +936,9 @@ export async function sendOnDeviceChat(
     } catch (error) {
       const failed = current;
       if (signal?.aborted || !isContextFull(error) || !failed?.turn) throw error;
+      if (attachmentChat) {
+        throw new UserFacingError('The on-device model context is full. Approved tools may already have run. Start a new chat with smaller files.');
+      }
       // Once more on a session with room: the turns before this one come over
       // as their text, without the tool results that filled the context, and
       // this turn as it is. The tools stay, since the turn holds tool calls.
@@ -916,8 +948,20 @@ export async function sendOnDeviceChat(
     }
   }
 
-  const message = request.message ?? '';
+  const message = formatAttachmentMessage(request.message ?? '', attachments);
   const state = await getSession(request, signal);
+  if (attachmentChat) {
+    if (state.overflowed) {
+      throw new UserFacingError('The on-device model context overflowed. Start a new chat and attach the files again to keep their full contents available.');
+    }
+    const inputUsage = await state.session.measureContextUsage(message, { signal });
+    signal?.throwIfAborted();
+    if (state.session.contextUsage + inputUsage + 256 > state.session.contextWindow) {
+      throw new UserFacingError(
+        'The message and files do not fit in the on-device model context. Use smaller files or start a new chat. This message was not submitted; files were not truncated.'
+      );
+    }
+  }
   try {
     return await startTurn(state, message, signal, onText, stopOnToolCall);
   } catch (error) {
@@ -925,6 +969,9 @@ export async function sendOnDeviceChat(
     // Tools that ran would run again.
     const ranTools = state.turn?.ranTools ?? false;
     const contextFull = isContextFull(error);
+    if (attachmentChat && contextFull) {
+      throw new UserFacingError('The on-device model context is full. Start a new chat with smaller files. Approved tools may already have run.');
+    }
     if (signal?.aborted || ranTools || !(contextFull || isWorthRetrying(error))) throw error;
 
     // The failed turn never made it into the history, so what is replayed is

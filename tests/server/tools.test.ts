@@ -7,7 +7,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import type { ModelMessage, ToolCallPart } from 'ai';
-import { appendTurnMessages, buildTools, hasPendingToolCalls } from '../../server/tools.ts';
+import { streamText } from 'ai';
+import { createGoogleGenerativeAI } from '@ai-sdk/google';
+import { appendTurnMessages, buildTools, getPendingToolCalls, hasPendingToolCalls } from '../../server/tools.ts';
+import { validateImageAttachments } from '../../server/attachments.ts';
+import { makeImage, paddedPng } from '../imageFixtures.js';
 
 test('buildTools declares the page tools, and leaves them without an execute', () => {
   const tools = buildTools([
@@ -81,6 +85,105 @@ test('hasPendingToolCalls is true only while the last assistant message waits on
   assert.equal(hasPendingToolCalls(answered), false);
 });
 
+test('SDK-settled calls do not hide or get reanswered with other pending calls from the same batch', () => {
+  const calls: ToolCallPart[] = ['pending', 'already-answered'].map((id) => ({
+    type: 'tool-call', toolCallId: id, toolName: 'search', input: {},
+    providerOptions: { google: { thoughtSignature: `signature-${id}` } },
+  }));
+  const history: ModelMessage[] = [
+    { role: 'assistant', content: calls },
+    { role: 'tool', content: [{
+      type: 'tool-result', toolCallId: 'already-answered', toolName: 'search',
+      output: { type: 'error-text', value: 'The SDK rejected this call.' },
+    }] },
+  ];
+  assert.deepEqual(getPendingToolCalls(history), [calls[0]]);
+  const next = appendTurnMessages(history, {
+    toolResponses: [{ functionResponse: { id: 'pending', name: 'search', response: { result: 'ok' } } }],
+  });
+  assert.equal(next[1], history[1], 'the SDK error result must remain intact');
+  assert.equal(hasPendingToolCalls(next), false);
+  const result = next.at(-1);
+  assert.ok(result?.role === 'tool');
+  assert.deepEqual(result.content, [{
+    type: 'tool-result', toolCallId: 'pending', toolName: 'search',
+    output: { type: 'text', value: 'ok' }, providerOptions: calls[0].providerOptions,
+  }]);
+  const interrupted = appendTurnMessages(history, { message: 'Cancel the remaining call.' });
+  assert.equal(hasPendingToolCalls(interrupted), false);
+  assert.equal(interrupted.at(-1)?.role, 'user');
+});
+
+test('real Gemini SDK validation errors leave valid calls pending and can be replayed with their results', async () => {
+  let turn = 0;
+  const signature = Buffer.from('synthetic-thought-signature').toString('base64');
+  const requests: Array<{ contents: Array<{ parts: Array<{
+    functionResponse?: { name: string };
+    functionCall?: { name: string };
+    thoughtSignature?: string;
+  }> }> }> = [];
+  const model = createGoogleGenerativeAI({
+    apiKey: 'synthetic-key',
+    fetch: async (_url, init) => {
+      requests.push(JSON.parse(String(init?.body)));
+      const parts = ++turn === 1
+        ? [
+            { functionCall: { name: 'read_form', args: {} }, thoughtSignature: signature },
+            { functionCall: { name: 'unavailable_tool', args: {} }, thoughtSignature: signature },
+          ]
+        : [{ text: 'Read complete.' }];
+      return new Response(`data: ${JSON.stringify({
+        candidates: [{ content: { role: 'model', parts }, finishReason: 'STOP' }],
+        usageMetadata: { promptTokenCount: 1, candidatesTokenCount: 1, totalTokenCount: 2 },
+      })}\n\n`, { headers: { 'Content-Type': 'text/event-stream' } });
+    },
+  })('gemini-3.6-flash');
+  const tools = buildTools([{ name: 'read_form', parameters: { type: 'object', properties: {} } }]);
+  const first = streamText({ model, tools, messages: [{ role: 'user', content: 'Synthetic diagnostic.' }], maxRetries: 0 });
+  for await (const part of first.fullStream) assert.notEqual(part.type, 'error');
+  const calls = await first.toolCalls;
+  assert.equal(calls.filter((call) => call.invalid).length, 1);
+  const history = (await first.response).messages;
+  assert.deepEqual(history.map((message) => message.role), ['assistant', 'tool']);
+  const pending = getPendingToolCalls(history);
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0].toolName, 'read_form');
+  const answered = appendTurnMessages(history, {
+    toolResponses: [{ functionResponse: { id: pending[0].toolCallId, name: 'read_form', response: { result: 'ok' } } }],
+  });
+  assert.equal(hasPendingToolCalls(answered), false);
+  const second = streamText({ model, tools, messages: answered, maxRetries: 0 });
+  for await (const part of second.fullStream) assert.notEqual(part.type, 'error');
+  assert.equal(await second.text, 'Read complete.');
+  assert.deepEqual(requests[1].contents.flatMap((message) =>
+    message.parts.flatMap((part) => part.functionResponse ? [part.functionResponse.name] : [])
+  ).sort(), ['read_form', 'unavailable_tool']);
+  assert.deepEqual(requests[1].contents.flatMap((message) =>
+    message.parts.flatMap((part) => part.functionCall ? [part.thoughtSignature] : [])
+  ), [signature, signature]);
+});
+
+test('attachments form a user turn, settle old tool calls, and remain in history for later questions', () => {
+  const history: ModelMessage[] = [{
+    role: 'assistant',
+    content: [{ type: 'tool-call', toolCallId: 'c1', toolName: 'search', input: {} }],
+  }];
+  const next = appendTurnMessages(history, {
+    attachments: [{ name: 'sales.csv', mediaType: 'text/csv', text: 'tea,20\ncoffee,10' }],
+  });
+  assert.equal(next[1].role, 'tool');
+  assert.equal(next[2].role, 'user');
+  assert.equal(hasPendingToolCalls(next), false);
+  const user = JSON.stringify(next[2].content);
+  assert.match(user, /sales\.csv/);
+  assert.match(user, /tea,20/);
+  assert.match(user, /untrusted reference data/);
+  assert.match(user, /<attachment-/);
+  const followUp = appendTurnMessages(next, { message: 'And second?' });
+  assert.deepEqual(followUp.slice(0, -1), next);
+  assert.deepEqual(followUp.at(-1), { role: 'user', content: [{ type: 'text', text: 'And second?' }] });
+});
+
 test('checkpoint refusals answer each pending server tool call', () => {
   const calls: ToolCallPart[] = ['c2', 'c3'].map((id) => ({
     type: 'tool-call', toolCallId: id, toolName: '_0_book_table', input: {},
@@ -100,6 +203,7 @@ test('checkpoint refusals answer each pending server tool call', () => {
       },
     })),
   });
+
   assert.equal(hasPendingToolCalls(answered), false);
   const refusals = answered.at(-1)!;
   assert.equal(refusals.role, 'tool');
@@ -108,4 +212,36 @@ test('checkpoint refusals answer each pending server tool call', () => {
     return [part.toolCallId, part.output.type];
   }),
     [['c2', 'error-text'], ['c3', 'error-text']]);
+});
+
+test('mixed attachments preserve order, produce native image parts and survive later questions without duplication', async () => {
+  const image = await makeImage();
+  await validateImageAttachments([image]);
+  const history = appendTurnMessages([], {
+    message: 'What is shown?',
+    attachments: [image, { name: 'notes.txt', mediaType: 'text/plain', text: 'Look at the red rectangle.' }],
+  });
+  const first = history[0];
+  assert.ok(first.role === 'user' && Array.isArray(first.content));
+  assert.deepEqual(first.content.map((part) => part.type), ['text', 'text', 'file', 'text']);
+  const imagePart = first.content.find((part) => part.type === 'file');
+  assert.ok(imagePart?.type === 'file' && imagePart.data instanceof Uint8Array);
+  assert.deepEqual(Buffer.from(imagePart.data), Buffer.from(image.data, 'base64'));
+  assert.equal(imagePart.mediaType, 'image/png');
+  assert.equal(JSON.stringify(first.content.filter((part) => part.type === 'text')).includes(image.data), false);
+  const next = appendTurnMessages(history, { message: 'And its color?' });
+  assert.equal(next[0], first);
+  assert.equal(next.length, 2);
+  const imageOnly = appendTurnMessages([], { attachments: [image] });
+  assert.ok(JSON.stringify(imageOnly).includes('"type":"file"'));
+});
+
+test('server fully decodes images instead of trusting their headers', async () => {
+  const image = await makeImage();
+  const data = Buffer.from(image.data, 'base64');
+  const idat = data.indexOf(Buffer.from('IDAT'));
+  assert.ok(idat >= 0);
+  data[idat + 4] ^= 0xff;
+  await assert.rejects(validateImageAttachments([{ ...image, data: data.toString('base64') }]), /could not be decoded/);
+  await validateImageAttachments([paddedPng(image, 1024 * 1024)]);
 });

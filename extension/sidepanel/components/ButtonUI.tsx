@@ -10,17 +10,18 @@ export type ButtonVariant = 'live' | 'send' | 'stop';
 export interface ButtonUIProps {
   variant?: ButtonVariant;
   onClick?: () => void;
+  disabled?: boolean;
 }
 
 /**
  * ButtonUI Component
  * Circular action button rendered in the prompt composer toolbar.
  */
-export function ButtonUI({ variant = 'live', onClick }: ButtonUIProps) {
+export function ButtonUI({ variant = 'live', onClick, disabled = false }: ButtonUIProps) {
   const isStop = variant === 'stop';
 
   return (
-    <button type="button" className="button-ui" onClick={onClick} aria-label={variant}>
+    <button type="button" className="button-ui" onClick={onClick} aria-label={variant} disabled={disabled}>
       <div className="button-ui__icon-wrapper">
         {isStop ? (
           <SquareStopIcon size={12} color="#ffffff" />

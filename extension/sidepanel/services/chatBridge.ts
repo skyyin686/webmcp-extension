@@ -5,7 +5,11 @@
 
 import { postToBackend, streamChat } from './backendBridge.js';
 import { getSpotlightFence, resetOnDeviceChat, sendOnDeviceChat } from './promptApiBackend.js';
-import { type ChatTurnRequest, type ChatTurnResponse } from '../types/index.js';
+import { type ChatTurnRequest, type ChatTurnResponse, UserFacingError } from '../types/index.js';
+import {
+  AttachmentValidationError, isImageAttachment, MAX_CHAT_BODY_BYTES, MAX_IMAGE_CHAT_BODY_BYTES,
+  ON_DEVICE_IMAGE_NOTICE, validateAttachments,
+} from '../../../shared/attachments.ts';
 
 /**
  * Routes a chat turn to where the user asked for it to run: the browser's
@@ -25,6 +29,24 @@ export async function sendChatTurn(
   } = {}
 ): Promise<ChatTurnResponse> {
   const { signal, onDevice = false, onText, stopOnToolCall } = options;
+  try {
+    const attachments = validateAttachments(request.attachments);
+    const hasImages = attachments.some(isImageAttachment);
+    if (hasImages && onDevice) throw new UserFacingError(ON_DEVICE_IMAGE_NOTICE);
+    if (attachments.length > 0 || request.attachmentChat) {
+      if (attachments.length > 0 && request.toolResponses) {
+        throw new UserFacingError('Attach files to a user message, not to tool results.');
+      }
+      request = { ...request, attachmentChat: true, ...(attachments.length > 0 && { attachments }) };
+      const maxBytes = hasImages ? MAX_IMAGE_CHAT_BODY_BYTES : MAX_CHAT_BODY_BYTES;
+      if (!onDevice && new TextEncoder().encode(JSON.stringify(request)).byteLength > maxBytes) {
+        throw new UserFacingError(`The message, files or tool data exceed the ${maxBytes / 1024 / 1024} MiB request limit. Use smaller files or start a new chat.`);
+      }
+    }
+  } catch (error) {
+    if (error instanceof AttachmentValidationError) throw new UserFacingError(error.message);
+    throw error;
+  }
   if (onDevice) {
     // A new message with no chatId starts a new chat. Without an id here, the
     // on-device backend would carry on with whichever tab's chat it holds.

@@ -8,6 +8,8 @@ import { createHtmlTokenStreamer, renderStreamingHTML } from 'streaming-markdown
 
 export interface MarkdownTextProps {
   content?: string;
+  /** File-chat replies must not load images or log URLs that could contain file data. */
+  privateContent?: boolean;
   /**
    * Whether more of this text is still on its way. A reply that is finished is
    * flushed, which closes the constructs the last chunk left open.
@@ -28,6 +30,7 @@ export interface MarkdownStream {
   element: HTMLElement;
   /** Everything written so far, to tell a longer reply from a different one. */
   written: string;
+  privateContent: boolean;
   write(markdown: string): void;
   /** Closes what the Markdown left open. Nothing may be written after it. */
   end(): void;
@@ -47,7 +50,10 @@ function openLinksInATabOfTheirOwn(element: HTMLElement): void {
 }
 
 /** Exported for the tests, which drive it without React. */
-export function createMarkdownStream(element: HTMLElement): MarkdownStream {
+export function createMarkdownStream(
+  element: HTMLElement,
+  { privateContent = false }: Pick<MarkdownTextProps, 'privateContent'> = {}
+): MarkdownStream {
   // Each parser writes into a wrapper of its own rather than into the element
   // itself. Chunks reach the DOM through a stream, so they land a task after
   // they were parsed, and a parser that has been replaced still has some in
@@ -72,22 +78,28 @@ export function createMarkdownStream(element: HTMLElement): MarkdownStream {
   // createElement and append: no HTML string is ever parsed.
   const writer = renderStreamingHTML(wrapper).getWriter();
   const streamer = createHtmlTokenStreamer({
-    onHtml: (html) =>
+    onHtml: (html) => {
+      // Filter before creating a live image node: even disconnected images can fetch.
+      const token = privateContent && /^<img(?:\s|>)/i.test(html) ? '[Image hidden in file chat]' : html;
       void writer
-        .write(html)
+        .write(token)
         .then(() => {
           // An anchor arrives complete, with its href, so it is ready to mark
           // as soon as the sink has appended it.
-          if (html.startsWith('<a ')) openLinksInATabOfTheirOwn(wrapper);
+          if (token.startsWith('<a ')) openLinksInATabOfTheirOwn(wrapper);
         })
-        .catch(showAsText),
+        .catch(showAsText);
+    },
     onUnsafe: ({ attribute, value }) =>
-      console.warn(`[WebMCP] A model's reply linked to ${value}, which was dropped from ${attribute}.`),
+      console.warn(privateContent
+        ? '[WebMCP] An unsafe URL in a file-chat reply was dropped.'
+        : `[WebMCP] A model's reply linked to ${value}, which was dropped from ${attribute}.`),
   });
 
   const stream: MarkdownStream = {
     element,
     written: '',
+    privateContent,
     ended: false,
     write(markdown) {
       if (!markdown) return;
@@ -114,7 +126,7 @@ export function createMarkdownStream(element: HTMLElement): MarkdownStream {
  * it is and only the new words are appended. React owns the element and
  * nothing else, which is why the children are built by hand here.
  */
-export function MarkdownText({ content = '', streaming = false }: MarkdownTextProps) {
+export function MarkdownText({ content = '', streaming = false, privateContent = false }: MarkdownTextProps) {
   const elementRef = useRef<HTMLDivElement | null>(null);
   const streamRef = useRef<MarkdownStream | null>(null);
 
@@ -127,15 +139,15 @@ export function MarkdownText({ content = '', streaming = false }: MarkdownTextPr
     // and so is more text after the last one was closed, or an element put
     // back after the text was empty for a render. None of those can be reached
     // by appending, so the parser starts over on an empty element.
-    if (!stream || stream.ended || stream.element !== element || !content.startsWith(stream.written)) {
+    if (!stream || stream.ended || stream.element !== element || stream.privateContent !== privateContent || !content.startsWith(stream.written)) {
       stream?.end();
       element.replaceChildren();
-      stream = streamRef.current = createMarkdownStream(element);
+      stream = streamRef.current = createMarkdownStream(element, { privateContent });
     }
 
     stream.write(content.slice(stream.written.length));
     if (!streaming) stream.end();
-  }, [content, streaming]);
+  }, [content, streaming, privateContent]);
 
   useEffect(() => {
     return () => {

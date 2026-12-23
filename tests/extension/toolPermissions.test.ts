@@ -7,6 +7,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import React from 'react';
 import { renderToString } from 'react-dom/server';
+import { parseHTML } from 'linkedom';
 
 import { Switch } from '../../extension/sidepanel/components/Switch.js';
 import { SettingsScreen } from '../../extension/sidepanel/screens/SettingsScreen.js';
@@ -16,8 +17,11 @@ import { ChatBubble } from '../../extension/sidepanel/components/ChatBubble.js';
 import {
   allowToolForSession,
   applyToolPermissionDecision,
+  clearPanelToolPermissions,
   clearSessionToolPermissions,
   isGrantEligible,
+  isPanelGrantEligible,
+  isToolAllowedForPanel,
   isToolAllowedForSession,
   needsToolPermission,
   originOfUrl,
@@ -481,6 +485,120 @@ test('a consequential tool always asks, whatever the settings say', () => {
     needsToolPermission({ ...consequential, sensitiveActionAlerts: false, readOnlyHint: true }),
     true
   );
+});
+
+test('file chats with parameters still require consent despite read-only hints, disabled alerts and chat grants', () => {
+  clearSessionToolPermissions();
+  const base = {
+    origin: 'https://shop.example',
+    toolName: 'search_products',
+    tabId: TAB,
+    attachmentChat: true,
+    inputArgs: { query: 'file data' },
+  };
+  allowToolForSession(base.origin, base.toolName, TAB);
+  for (const settings of [
+    { sensitiveActionAlerts: true, readOnlyHint: true },
+    { sensitiveActionAlerts: false, readOnlyHint: true },
+    { sensitiveActionAlerts: false, readOnlyHint: false },
+    { sensitiveActionAlerts: true, consequentialHint: true },
+  ]) {
+    assert.equal(needsToolPermission({ ...base, ...settings }), true);
+    assert.equal(isGrantEligible({ ...base, ...settings }), false);
+  }
+  clearSessionToolPermissions();
+  assert.equal(applyToolPermissionDecision('deny', base), false);
+  assert.equal(applyToolPermissionDecision('allow', base), true);
+  assert.equal(applyToolPermissionDecision('allowAlways', base), true);
+  assert.equal(isToolAllowedForSession(base.origin, base.toolName, TAB), false);
+  assert.equal(needsToolPermission({ ...base, sensitiveActionAlerts: false }), true);
+});
+
+test('only explicitly read-only empty-object calls bypass additional file confirmation', () => {
+  const base = {
+    origin: 'https://shop.example', toolName: 'read_form', tabId: TAB,
+    attachmentChat: true, sensitiveActionAlerts: true, readOnlyHint: true, inputArgs: {},
+  };
+  assert.equal(needsToolPermission(base), false);
+  assert.equal(needsToolPermission({ ...base, readOnlyHint: false }), true);
+  assert.equal(needsToolPermission({ ...base, readOnlyHint: undefined }), true);
+  assert.equal(needsToolPermission({ ...base, consequentialHint: true }), true);
+  for (const inputArgs of [undefined, null, [], '', 0, { value: null }, { value: '' }]) {
+    assert.equal(needsToolPermission({ ...base, inputArgs }), true);
+  }
+});
+
+test('panel grants span chats and tabs but never another origin, tool or consequential action', () => {
+  clearPanelToolPermissions();
+  const base = {
+    origin: 'https://shop.example', verifiedOrigin: 'https://shop.example', toolName: 'search_products',
+    tabId: TAB, attachmentChat: true, inputArgs: { query: 'file data' }, sensitiveActionAlerts: true,
+  };
+  try {
+    assert.equal(needsToolPermission(base), true);
+    assert.equal(isPanelGrantEligible(base), true);
+    applyToolPermissionDecision('allowUntilClose', base);
+    assert.equal(needsToolPermission(base), false);
+    clearSessionToolPermissions(TAB);
+    assert.equal(needsToolPermission({ ...base, tabId: 2 }), false);
+    assert.equal(needsToolPermission({ ...base, tabId: 2, attachmentChat: false }), false);
+    assert.equal(needsToolPermission({ ...base, verifiedOrigin: undefined }), true);
+    for (const origin of ['https://other.example', 'http://shop.example', 'https://shop.example:8443']) {
+      assert.equal(needsToolPermission({ ...base, origin, verifiedOrigin: origin }), true);
+    }
+    assert.equal(needsToolPermission({ ...base, toolName: 'other_tool' }), true);
+    const consequential = { ...base, consequentialHint: true, readOnlyHint: true, inputArgs: {}, sensitiveActionAlerts: false };
+    assert.equal(isPanelGrantEligible(consequential), false);
+    assert.equal(needsToolPermission(consequential), true);
+    clearPanelToolPermissions();
+    applyToolPermissionDecision('allowUntilClose', consequential);
+    assert.equal(isToolAllowedForPanel(base.origin, base.toolName), false);
+    applyToolPermissionDecision('allowUntilClose', { ...base, verifiedOrigin: undefined });
+    assert.equal(isToolAllowedForPanel(base.origin, base.toolName), false);
+    assert.equal(needsToolPermission(base), true);
+  } finally {
+    clearPanelToolPermissions();
+  }
+});
+
+test('file consent shows full parameters and offers panel grants only for reversible tools', () => {
+  const args = { customer: '<img src=x onerror=alert(1)>', notes: 'a'.repeat(4000) + 'last character', nested: { value: null } };
+  const argumentsJson = JSON.stringify(args, null, 2);
+  for (const consequential of [false, true]) {
+    const html = renderToString(React.createElement(AllowToolPermissionCard, {
+      toolName: 'submit_form',
+      origin: 'https://iframe.example:8443',
+      attachmentConsent: { origin: 'https://iframe.example:8443', argumentsJson },
+      consequential,
+      onAllow: () => {},
+      onAlwaysAllow: () => {},
+      onAllowUntilClose: () => {},
+      onDeny: () => {},
+    }));
+    const { document } = parseHTML(html);
+    assert.equal(document.querySelector('.tool-permission-card__tool-name')?.textContent, 'submit_form');
+    assert.equal(document.querySelector('.tool-permission-card__target span')?.textContent, 'https://iframe.example:8443');
+    assert.equal(document.querySelector('.tool-permission-card__parameters')?.textContent, argumentsJson);
+    assert.equal(document.querySelector('.tool-permission-card__btn--allow')?.textContent, 'Allow once');
+    assert.equal(document.querySelector('.tool-permission-card__btn--always'), null);
+    assert.equal(document.querySelector('img'), null);
+    assert.match(document.querySelector('#permission-attachment-warning')?.textContent ?? '', /Review the data/);
+    assert.equal(Boolean(document.querySelector('#permission-warning')), consequential);
+    assert.equal(Boolean(document.querySelector('.tool-permission-card__btn--until-close')), !consequential);
+    if (!consequential) {
+      assert.match(document.querySelector('#permission-panel-grant-note')?.textContent ?? '', /submit_form on https:\/\/iframe\.example:8443/);
+      assert.match(document.querySelector('#permission-panel-grant-note')?.textContent ?? '', /across tabs and new chats/);
+    }
+  }
+  let selected = false;
+  const card = AllowToolPermissionCard({
+    toolName: 'search_products', origin: 'https://shop.example',
+    onAllow: () => {}, onDeny: () => {}, onAllowUntilClose: () => { selected = true; },
+  });
+  const button = findByClass(card, 'tool-permission-card__btn--until-close');
+  assert.ok(button);
+  (button.props.onClick as () => void)();
+  assert.equal(selected, true);
 });
 
 test('a consequential tool can never be granted for the session', () => {

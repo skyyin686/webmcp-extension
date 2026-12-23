@@ -4,6 +4,7 @@
  */
 
 import { ShieldIcon, SymbolIcon } from './Icons.js';
+import type { AttachmentToolConsent } from '../types/index.js';
 
 export interface AllowToolPermissionCardProps {
   toolName: string;
@@ -19,12 +20,14 @@ export interface AllowToolPermissionCardProps {
    * button however the caller was configured.
    */
   consequential?: boolean;
+  attachmentConsent?: AttachmentToolConsent;
   onAllow: () => void;
   /**
    * Allow this tool for the rest of the session. The button is left out when
    * this is missing, which is the case for a page with no origin to remember.
    */
   onAlwaysAllow?: () => void;
+  onAllowUntilClose?: () => void;
   onDeny: () => void;
 }
 
@@ -54,8 +57,10 @@ export function AllowToolPermissionCard({
   toolDescription,
   origin,
   consequential = false,
+  attachmentConsent,
   onAllow,
   onAlwaysAllow,
+  onAllowUntilClose,
   onDeny,
 }: AllowToolPermissionCardProps) {
   const siteLabel = labelForOrigin(origin);
@@ -65,9 +70,9 @@ export function AllowToolPermissionCard({
   // never appears on touch.
   const alwaysAllowLabel = siteLabel ? `Allow on ${siteLabel} for this chat` : 'Allow for this chat';
 
-  // Belt and braces: the hook already withholds the callback for a consequential
-  // tool, and the card refuses to draw the button even if one is handed to it.
-  const showAlwaysAllow = Boolean(onAlwaysAllow) && !consequential;
+  // The card also withholds standing grants if a caller accidentally offers one.
+  const showAlwaysAllow = Boolean(onAlwaysAllow) && !consequential && !attachmentConsent;
+  const showPanelGrant = Boolean(onAllowUntilClose && origin) && !consequential;
 
   const classNames = ['tool-permission-card'];
   if (consequential) classNames.push('tool-permission-card--consequential');
@@ -77,7 +82,10 @@ export function AllowToolPermissionCard({
       className={classNames.join(' ')}
       role="alertdialog"
       aria-labelledby="permission-title"
-      aria-describedby={consequential ? 'permission-warning' : 'permission-details'}
+      aria-describedby={[
+        consequential ? 'permission-warning' : 'permission-details',
+        ...(attachmentConsent ? ['permission-attachment-warning'] : []),
+      ].join(' ')}
     >
       {/* Header section with Shield Icon and Titles */}
       <div className="tool-permission-card__header">
@@ -90,10 +98,10 @@ export function AllowToolPermissionCard({
         </div>
         <div className="tool-permission-card__title-group">
           <h3 id="permission-title" className="tool-permission-card__title">
-            {consequential ? 'This action may be irreversible' : 'Allow tool actions'}
+            {consequential ? 'This action may be irreversible' : attachmentConsent ? 'Allow this tool call?' : 'Allow tool actions'}
           </h3>
           <p className="tool-permission-card__subtitle">
-            {consequential
+            {consequential || attachmentConsent
               ? 'Check the details before you continue.'
               : 'Let this tool complete task for you'}
           </p>
@@ -111,6 +119,25 @@ export function AllowToolPermissionCard({
           </span>
         </div>
       </div>
+
+      {attachmentConsent && (
+        <>
+          <p id="permission-attachment-warning" className="tool-permission-card__warning">
+            This chat contains files. Allowing this call sends the parameters below to the
+            target website. Review the data before continuing.
+          </p>
+          <div className="tool-permission-card__call-details">
+            <p className="tool-permission-card__target">
+              <strong>Target website</strong>
+              <span dir="ltr">{attachmentConsent.origin}</span>
+            </p>
+            <strong id="permission-parameters-label">Parameters to send</strong>
+            <pre className="tool-permission-card__parameters" tabIndex={0} dir="ltr" aria-labelledby="permission-parameters-label">
+              {attachmentConsent.argumentsJson}
+            </pre>
+          </div>
+        </>
+      )}
 
       {consequential && (
         <p id="permission-warning" className="tool-permission-card__warning">
@@ -134,7 +161,7 @@ export function AllowToolPermissionCard({
           className="tool-permission-card__btn tool-permission-card__btn--allow"
           onClick={onAllow}
         >
-          Allow
+          {attachmentConsent ? 'Allow once' : 'Allow'}
         </button>
       </div>
 
@@ -147,6 +174,23 @@ export function AllowToolPermissionCard({
         >
           {alwaysAllowLabel}
         </button>
+      )}
+      {showPanelGrant && (
+        <>
+          <button
+            type="button"
+            className="tool-permission-card__btn tool-permission-card__btn--until-close"
+            onClick={onAllowUntilClose}
+            aria-describedby="permission-panel-grant-note"
+          >
+            Allow and don’t ask again until panel closes
+          </button>
+          <p id="permission-panel-grant-note" className="tool-permission-card__grant-note">
+            Only {toolName} on {origin}. Applies across tabs and new chats, including future
+            parameters that may contain file data. Closing this side panel clears this choice.
+            Irreversible actions still need confirmation.
+          </p>
+        </>
       )}
     </div>
   );

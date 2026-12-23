@@ -76,6 +76,7 @@ export const AutomationIcon = (p: IconProp) => <SymbolIcon name="automation" siz
 export const CloseIcon = (p: IconProp) => <SymbolIcon name="close" size={20} {...p} />;
 export const EditSquareIcon = (p: IconProp) => <SymbolIcon name="edit_square" size={20} {...p} />;
 export const SettingsIcon = (p: IconProp) => <SymbolIcon name="settings" size={20} {...p} />;
+export const AttachFileIcon = (p: IconProp) => <SymbolIcon name="attach_file" size={20} {...p} />;
 export const ArrowDownIcon = (p: IconProp) => <SymbolIcon name="keyboard_arrow_down" size={16} {...p} />;
 export const ArrowUpIcon = (p: IconProp) => <SymbolIcon name="keyboard_arrow_up" size={16} {...p} />;
 export const ShieldIcon = (p: IconProp) => <SymbolIcon name="shield" size={20} {...p} />;

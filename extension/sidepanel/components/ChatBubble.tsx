@@ -11,12 +11,18 @@ import {
   type AllowToolPermissionCardProps,
 } from './AllowToolPermissionCard.js';
 import { ToolCheckpointCard, type ToolCheckpointCardProps } from './ToolCheckpointCard.js';
+import { AttachmentList } from './AttachmentList.js';
+import type { AttachmentDraft } from '../types/index.js';
 
 export interface ChatBubbleProps {
   showTab?: boolean;
   tabProps?: AttachedTabProps;
   textProps?: TextInputProps;
   toolbarProps?: ToolbarProps;
+  attachments?: AttachmentDraft[];
+  onRemoveAttachment?: (id: string) => void;
+  attachmentError?: string | null;
+  attachmentNotice?: string;
   permissionProps?: AllowToolPermissionCardProps | null;
   /** Asks whether the agent may keep using tools, in the same place as a permission prompt. */
   checkpointProps?: ToolCheckpointCardProps | null;
@@ -33,6 +39,10 @@ export function ChatBubble({
   tabProps,
   textProps = {},
   toolbarProps = {},
+  attachments = [],
+  onRemoveAttachment,
+  attachmentError,
+  attachmentNotice,
   permissionProps = null,
   checkpointProps = null,
 }: ChatBubbleProps) {
@@ -48,8 +58,19 @@ export function ChatBubble({
       ) : checkpointProps ? (
         <ToolCheckpointCard {...checkpointProps} />
       ) : (
-        <div className="chat-bubble__input-field">
+        <div
+          className="chat-bubble__input-field"
+          onPaste={(event) => {
+            const images = Array.from(event.clipboardData.files).filter((file) => file.type.startsWith('image/'));
+            if (images.length === 0 || !toolbarProps.onAttachFiles) return;
+            if (!event.clipboardData.getData('text/plain')) event.preventDefault();
+            toolbarProps.onAttachFiles(images);
+          }}
+        >
+          <AttachmentList attachments={attachments} onRemove={onRemoveAttachment} />
+          {attachmentError && <p className="attachment__error" role="alert">{attachmentError}</p>}
           <TextInput {...textProps} />
+          {attachmentNotice && <p className="attachment-notice">{attachmentNotice}</p>}
           <Toolbar {...toolbarProps} />
         </div>
       )}

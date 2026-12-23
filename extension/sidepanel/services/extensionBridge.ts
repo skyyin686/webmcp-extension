@@ -4,6 +4,7 @@
  */
 
 import { getAllFrameOrigins } from '../../frameOrigins.js';
+import { originOfUrl } from './toolPermissions.js';
 
 interface GlobalWindowWithChrome {
   chrome?: typeof chrome;
@@ -104,6 +105,25 @@ export class ToolError extends Error {
   override name = 'ToolError';
 }
 
+export interface ToolExecutionTarget {
+  origin: string;
+  documentId: string;
+}
+
+/** Resolves the receiving document through Chrome, not through page-supplied tool metadata. */
+export async function getToolExecutionTarget(tabId: number, frameId: number): Promise<ToolExecutionTarget> {
+  const chromeApi = getChrome();
+  if (!chromeApi?.webNavigation?.getFrame) {
+    throw new Error('Cannot verify the target website for this tool. No parameters were sent.');
+  }
+  const frame = await chromeApi.webNavigation.getFrame({ tabId, frameId });
+  const origin = originOfUrl(frame?.url);
+  if (!frame || frame.errorOccurred || frame.documentLifecycle !== 'active' || !frame.documentId || !origin) {
+    throw new Error('Cannot verify the target website for this tool. Refresh the page and try again. No parameters were sent.');
+  }
+  return { origin, documentId: frame.documentId };
+}
+
 /**
  * Executes a tool on the target Chrome tab/iframe.
  *
@@ -122,7 +142,12 @@ export async function executeTabTool(
   inputArgs: Record<string, unknown>,
   frameId: number,
   tabId: number,
-  options: { onTabChanged?: (tabId: number) => void } = {}
+  options: {
+    onTabChanged?: (tabId: number) => void;
+    /** Pins a confirmed call to the exact document the user approved, even if its frame navigates. */
+    documentId?: string;
+    privateContent?: boolean;
+  } = {}
 ): Promise<unknown> {
   const chromeApi = getChrome();
   if (!chromeApi?.tabs) throw new Error('No active tab available for tool execution.');
@@ -159,8 +184,8 @@ export async function executeTabTool(
     try {
       reply = await chromeApi.tabs.sendMessage(
         targetTabId,
-        { action: 'EXECUTE_TOOL', name, inputArgs },
-        { frameId },
+        { action: 'EXECUTE_TOOL', name, inputArgs, ...(options.privateContent && { privateContent: true }) },
+        { frameId, ...(options.documentId && { documentId: options.documentId }) },
       );
     } catch (err: unknown) {
       const error = err as { message?: string };
@@ -185,7 +210,7 @@ export async function executeTabTool(
 
     return await chromeApi.tabs.sendMessage(
       targetTabId,
-      { action: 'GET_CROSS_DOCUMENT_SCRIPT_TOOL_RESULT' },
+      { action: 'GET_CROSS_DOCUMENT_SCRIPT_TOOL_RESULT', ...(options.privateContent && { privateContent: true }) },
       // The original frameId only makes sense in the original tab.
       { frameId: targetTabId === tabId ? frameId : 0 },
     );

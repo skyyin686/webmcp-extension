@@ -174,7 +174,7 @@ test('extensionBridge - executeTabTool throws error when chrome.tabs is unavaila
   }
 });
 
-test('content script - EXECUTE_TOOL passes object inputArgs and replies with errors', async () => {
+test('content script - EXECUTE_TOOL passes object inputArgs, replies with errors and redacts attachment parameters', async (t) => {
   setupTestChrome();
   const origWindow = globalThis.window;
   const origDocument = globalThis.document;
@@ -271,6 +271,16 @@ test('content script - EXECUTE_TOOL passes object inputArgs and replies with err
       messageListener!({ action: 'EXECUTE_TOOL', name: 'book_room', inputArgs: {} }, {}, resolve);
     });
     assert.deepEqual(resolvedTargets, ['book_frame']);
+
+    const debug: unknown[][] = [];
+    t.mock.method(console, 'debug', (...args: unknown[]) => { debug.push(args); });
+    const privateArgs = { notes: 'private-file-sentinel' };
+    await new Promise((resolve) => {
+      messageListener!({ action: 'EXECUTE_TOOL', name: 'book_room', inputArgs: privateArgs, privateContent: true }, {}, resolve);
+    });
+    assert.deepEqual(executedArgs.at(-1), privateArgs, 'approved private arguments still reach the tool');
+    assert.doesNotMatch(JSON.stringify(debug), /private-file-sentinel/);
+    assert.match(JSON.stringify(debug), /details omitted for attachment chat/);
   } finally {
     globalThis.window = origWindow;
     globalThis.document = origDocument;
@@ -389,6 +399,13 @@ test('backendBridge - streamChat reports text as it arrives and resolves with th
         { error: 'Quota exceeded' },
       ])) as typeof fetch;
     await assert.rejects(() => streamChat('/api/chat', { message: 'Hi' }), { message: 'Quota exceeded' });
+
+    for (const code of ['INVALID_TOOL_CALL', 'TOOL_STATE_MISMATCH', 'IMAGE_INPUT_FAILED']) {
+      globalThis.fetch = async () => ndjsonStreamResponse([{ error: 'Safe, actionable model error.', code }]);
+      await assert.rejects(() => streamChat('/api/chat', { attachmentChat: true }), {
+        name: 'UserFacingError', message: 'Safe, actionable model error.',
+      });
+    }
 
     const dying = (error: Error) => () =>
       new Response(

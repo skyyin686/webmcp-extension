@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import type { Attachment } from '../../../shared/attachments.ts';
+
 export interface WebMCPTool {
   name: string;
   description?: string;
@@ -39,6 +41,11 @@ export interface ToolDeclaration {
 export interface ChatTurnRequest {
   chatId?: string;
   message?: string;
+  attachments?: Attachment[];
+  /** A successful earlier turn exists and must not be silently replaced after server eviction/restart. */
+  resume?: boolean;
+  /** Sticky for this conversation: file-sharing permission rules and no server payload logging. */
+  attachmentChat?: boolean;
   toolResponses?: Array<{
     functionResponse: {
       id?: string;
@@ -65,9 +72,31 @@ export interface ChatMessage {
   id: number;
   role: 'user' | 'ai' | 'error';
   text: string;
+  attachments?: AttachmentSummary[];
   activityLogs?: ActivityEntry[];
   /** Written by the on-device model rather than the backend server. */
   onDevice?: boolean;
+}
+
+export interface AttachmentSummary {
+  id: string;
+  name: string;
+  size: number;
+  kind?: 'image';
+  preview?: { url: string; width: number; height: number };
+}
+
+export type AttachmentDraft = AttachmentSummary & (
+  | { status: 'reading' }
+  | { status: 'ready'; attachment: Attachment }
+  | { status: 'error'; error: string }
+);
+
+export interface AttachmentToolConsent {
+  /** Verified origin of the document that will receive the call, including iframe tools. */
+  origin: string;
+  /** The full JSON parameters of this call, captured before asking for permission. */
+  argumentsJson: string;
 }
 
 /**
@@ -85,14 +114,17 @@ export interface PendingToolPermission {
    * The prompt is mandatory and cannot be remembered.
    */
   consequential?: boolean;
+  attachmentConsent?: AttachmentToolConsent;
   /** Run the tool this once. */
   allow: () => void;
   /**
    * Run the tool now and every other time this origin calls it, until the chat
    * is reset or the panel is closed. Absent when the grant would not mean what
-   * the button says — including for anything consequential.
+   * the button says — including for anything consequential or a chat with attachments.
    */
   allowAlways?: () => void;
+  /** Grant this tool on its verified origin across chats and tabs until the panel closes. */
+  allowUntilClose?: () => void;
   deny: () => void;
 }
 

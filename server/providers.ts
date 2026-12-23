@@ -107,6 +107,8 @@ export interface ProviderConfig {
   /** Why no model could be made, if so. */
   problem: string | null;
   model: ChatModel | null;
+  imageInput: boolean;
+  imageInputProblem: string | null;
 }
 
 /**
@@ -140,12 +142,24 @@ export function loadProviders(env: DotEnv = {}): ProviderConfig {
   }
 
   let model: ChatModel | null = null;
+  let usesGateway = false;
   if (!problem && parsed) {
     const provider = PROVIDERS[parsed.providerId];
     const apiKey = readEnv(env, provider.keys);
     const baseURL = getEnv(env, provider.baseUrl) || undefined;
+    usesGateway = Boolean(baseURL);
     model = provider.open({ apiKey: apiKey ?? undefined, baseURL })(parsed.modelId);
   }
+
+  const imageSetting = getEnv(env, 'WEBMCP_IMAGE_INPUT')?.trim().toLowerCase();
+  const knownVisionDefault = parsed && PROVIDERS[parsed.providerId].defaultModel === `${parsed.providerId}:${parsed.modelId}`;
+  const imageInput = imageSetting === '1' || imageSetting === 'true' ||
+    (imageSetting === undefined && Boolean(knownVisionDefault) && !usesGateway);
+  const invalidImageSetting = imageSetting !== undefined && !['0', '1', 'true', 'false'].includes(imageSetting);
+  const imageInputProblem = invalidImageSetting
+    ? 'WEBMCP_IMAGE_INPUT must be 0 or 1. Text chat can continue; image input is disabled.'
+    : imageInput ? null
+    : 'Image input is not enabled for this model configuration. Configure a vision-capable model and set WEBMCP_IMAGE_INPUT=1 after verifying that the model and any gateway accept images.';
 
   return {
     configured,
@@ -153,6 +167,8 @@ export function loadProviders(env: DotEnv = {}): ProviderConfig {
     spec: parsed,
     problem,
     model,
+    imageInput,
+    imageInputProblem,
   };
 }
 

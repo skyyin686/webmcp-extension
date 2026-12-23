@@ -38,6 +38,7 @@ type StubTurn = Array<string | { type: 'tool-call'; value: StubCall }>;
 interface StubSession extends EventTarget {
   contextUsage: number;
   contextWindow: number;
+  measureContextUsage: (input: unknown) => Promise<number>;
   promptStreaming: (input: unknown, options?: { signal?: AbortSignal }) => ReadableStream<unknown>;
   destroy: () => void;
 }
@@ -54,6 +55,7 @@ interface Stub {
   overflowOnTurn: number;
   /** Languages the model reports as unavailable. */
   unsupportedLanguages: string[];
+  measuredUsage: number;
 }
 
 /**
@@ -62,7 +64,7 @@ interface Stub {
  * it is aborted.
  */
 function installPromptApiStub(script: Array<StubTurn | null>): Stub {
-  const stub: Stub = { creates: [], inputs: [], sessions: [], destroyed: 0, availability: 'available', usagePerTurn: 0, overflowOnTurn: 0, unsupportedLanguages: [] };
+  const stub: Stub = { creates: [], inputs: [], sessions: [], destroyed: 0, availability: 'available', usagePerTurn: 0, overflowOnTurn: 0, unsupportedLanguages: [], measuredUsage: 10 };
   let turn = 0;
 
   const globals = globalThis as unknown as Record<string, unknown>;
@@ -101,6 +103,9 @@ function installPromptApiStub(script: Array<StubTurn | null>): Stub {
       const session = Object.assign(new EventTarget(), {
         contextUsage: 0,
         contextWindow: 1000,
+        async measureContextUsage() {
+          return stub.measuredUsage;
+        },
         destroy() {
           stub.destroyed++;
         },
@@ -157,6 +162,104 @@ type ResponseTurn = Array<{
   role: string;
   content: Array<{ type: string; value: Record<string, unknown> }>;
 }>;
+
+test('on-device attachments are reference data, survive tab switches, and retain available tools', async () => {
+  const stub = installPromptApiStub([['Tea.'], ['Other tab.'], ['Coffee.'], ['Normal chat.']]);
+  const attachment = { name: 'sales.csv', mediaType: 'text/csv', text: 'product,amount\ntea,20\ncoffee,10' };
+  try {
+    await sendOnDeviceChat({ chatId: 'files', attachments: [attachment], tools: buildToolDecls([BOOK_TOOL]) });
+    assert.ok(Array.isArray(stub.creates[0].tools));
+    assert.match(JSON.stringify(stub.inputs[0]), /untrusted reference data/);
+    assert.ok(JSON.stringify(stub.inputs[0]).includes('sales.csv'));
+    assert.ok(JSON.stringify(stub.inputs[0]).includes('tea,20'));
+
+    await sendOnDeviceChat({ chatId: 'other', message: 'Hello' });
+    await sendOnDeviceChat({ chatId: 'files', message: 'And second?', tools: buildToolDecls([BOOK_TOOL]), attachmentChat: false });
+    assert.ok(Array.isArray(stub.creates.at(-1)?.tools));
+    assert.ok(JSON.stringify(stub.creates.at(-1)?.initialPrompts).includes('tea,20'));
+    assert.equal(stub.inputs[2], 'And second?');
+
+    resetOnDeviceChat('files');
+    await assert.rejects(
+      sendOnDeviceChat({ chatId: 'files', message: 'Continue', attachmentChat: true }),
+      /attach the files again/
+    );
+    await sendOnDeviceChat({ chatId: 'files', message: 'Use page tools', tools: buildToolDecls([BOOK_TOOL]) });
+    assert.ok(Array.isArray(stub.creates.at(-1)?.tools));
+  } finally {
+    uninstallPromptApiStub();
+  }
+});
+
+test('on-device file input is measured against remaining context and never truncated or submitted when over budget', async () => {
+  const stub = installPromptApiStub([['Fits.']]);
+  const attachment = { name: 'notes.txt', mediaType: 'text/plain', text: 'some text' };
+  try {
+    stub.measuredUsage = 744;
+    await sendOnDeviceChat({ chatId: 'fits', attachments: [attachment] });
+    assert.equal(stub.inputs.length, 1, '744 input tokens plus 256 reserved tokens fit exactly');
+    stub.sessions[0].contextUsage = 1;
+    await assert.rejects(
+      sendOnDeviceChat({ chatId: 'fits', message: 'A follow-up' }),
+      /do not fit in the on-device model context/
+    );
+    assert.equal(stub.inputs.length, 1, 'context rejection must not call promptStreaming');
+    resetOnDeviceChat();
+    stub.measuredUsage = 745;
+    await assert.rejects(
+      sendOnDeviceChat({ chatId: 'too-big', attachments: [attachment] }),
+      /Use smaller files/
+    );
+    assert.equal(stub.inputs.length, 1);
+  } finally {
+    uninstallPromptApiStub();
+  }
+});
+
+test('an overflowed file conversation requests reattachment instead of silently summarizing the file', async () => {
+  const stub = installPromptApiStub([['Answer.']]);
+  stub.overflowOnTurn = 1;
+  try {
+    await sendOnDeviceChat({
+      chatId: 'overflowed-file',
+      attachments: [{ name: 'notes.txt', mediaType: 'text/plain', text: 'Original file contents.' }],
+    });
+    await assert.rejects(
+      sendOnDeviceChat({ chatId: 'overflowed-file', message: 'Find the exact first line.' }),
+      /context overflowed.*attach the files again/
+    );
+    assert.equal(stub.inputs.length, 1);
+    assert.equal(stub.creates.length, 1, 'files must not be replaced with a summarized session');
+  } finally {
+    uninstallPromptApiStub();
+  }
+});
+
+test('a file-chat tool response that fills context fails explicitly instead of rebuilding with less history', async () => {
+  const stub = installPromptApiStub([[
+    { type: 'tool-call', value: { callID: 'file-call', name: '_0_book_table', arguments: { partySize: 2 } } },
+  ]]);
+  try {
+    const first = await sendOnDeviceChat({
+      chatId: 'file-tools',
+      attachments: [{ name: 'notes.txt', mediaType: 'text/plain', text: 'partySize: 2' }],
+      tools: buildToolDecls([BOOK_TOOL]),
+    });
+    assert.equal(first.functionCalls?.length, 1);
+    stub.sessions[0].promptStreaming = () => new ReadableStream({
+      start(controller) { controller.error(contextFull()); },
+    });
+    await assert.rejects(sendOnDeviceChat({
+      chatId: 'file-tools',
+      attachmentChat: true,
+      toolResponses: [{ functionResponse: { id: 'file-call', name: '_0_book_table', response: { result: 'Booked.' } } }],
+      tools: buildToolDecls([BOOK_TOOL]),
+    }), /Approved tools may already have run/);
+    assert.equal(stub.creates.length, 1, 'a file chat must not silently discard history to retry');
+  } finally {
+    uninstallPromptApiStub();
+  }
+});
 
 test('feature detection reports what the browser exposes', () => {
   assert.equal(isPromptApiSupported(), false);

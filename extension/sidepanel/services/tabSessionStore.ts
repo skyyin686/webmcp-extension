@@ -7,6 +7,7 @@ import { endChat } from './chatBridge.js';
 import { clearSessionToolPermissions } from './toolPermissions.js';
 import {
   type ActivityEntry,
+  type AttachmentDraft,
   type ChatMessage,
   type PendingToolCheckpoint,
   type PendingToolPermission,
@@ -24,6 +25,9 @@ import {
 interface TabSessionState {
   /** What is typed in the composer but not sent yet. */
   userPrompt: string;
+  attachments: AttachmentDraft[];
+  attachmentError: string | null;
+  attachmentChat: boolean;
   messages: ChatMessage[];
   busy: boolean;
   activityLog: ActivityEntry[];
@@ -47,6 +51,9 @@ interface TabSessionState {
  */
 const EMPTY_TAB_SESSION: TabSessionState = Object.freeze({
   userPrompt: '',
+  attachments: [],
+  attachmentError: null,
+  attachmentChat: false,
   messages: Object.freeze([]) as unknown as ChatMessage[],
   busy: false,
   activityLog: Object.freeze([]) as unknown as ActivityEntry[],
@@ -68,6 +75,7 @@ const EMPTY_TAB_SESSION: TabSessionState = Object.freeze({
 interface TabSessionInternals {
   /** Identifies the conversation to whichever backend is holding it. */
   chatId?: string;
+  hasModelHistory: boolean;
   abortController: AbortController | null;
   /** The activity of the turn in flight, for the message it ends up on. */
   turnLogs: ActivityEntry[];
@@ -79,6 +87,21 @@ type TabSessionPatch =
 
 function isUnchanged(previous: TabSessionState, next: TabSessionState): boolean {
   return (Object.keys(next) as Array<keyof TabSessionState>).every((key) => previous[key] === next[key]);
+}
+
+function imagePreviews(state: TabSessionState): Map<string, number> {
+  const previews = new Map<string, number>();
+  for (const file of [...state.attachments, ...state.messages.flatMap((message) => message.attachments ?? [])]) {
+    if (file.preview) previews.set(file.preview.url, file.size);
+  }
+  return previews;
+}
+
+function releaseUnusedPreviews(previous: TabSessionState, next: TabSessionState): void {
+  const retained = imagePreviews(next);
+  for (const url of imagePreviews(previous).keys()) {
+    if (!retained.has(url)) URL.revokeObjectURL(url);
+  }
 }
 
 /**
@@ -104,6 +127,10 @@ class TabSessionStore {
     return this.states.get(tabId) ?? EMPTY_TAB_SESSION;
   };
 
+  imageBytes(tabId: number): number {
+    return [...imagePreviews(this.getState(tabId)).values()].reduce((total, size) => total + size, 0);
+  }
+
   /** Whether `tabId` holds an active turn or existing conversation worth following in the background. */
   hasConversation(tabId: number): boolean {
     const state = this.states.get(tabId);
@@ -121,6 +148,7 @@ class TabSessionStore {
     const changes = typeof patch === 'function' ? patch(previous) : patch;
     const next: TabSessionState = { ...previous, ...changes };
     if (this.states.has(tabId) && isUnchanged(previous, next)) return;
+    releaseUnusedPreviews(previous, next);
     this.states.set(tabId, next);
     this.emit();
   }
@@ -129,7 +157,7 @@ class TabSessionStore {
   getInternals(tabId: number): TabSessionInternals {
     let internals = this.internals.get(tabId);
     if (!internals) {
-      internals = { chatId: undefined, abortController: null, turnLogs: [] };
+      internals = { chatId: undefined, hasModelHistory: false, abortController: null, turnLogs: [] };
       this.internals.set(tabId, internals);
     }
     return internals;
@@ -167,10 +195,14 @@ class TabSessionStore {
         internals.chatId = undefined;
       }
       internals.turnLogs = [];
+      internals.hasModelHistory = false;
     }
     clearSessionToolPermissions(tabId);
     this.update(tabId, {
       userPrompt: '',
+      attachments: [],
+      attachmentError: null,
+      attachmentChat: false,
       messages: [],
       activityLog: [],
       streamingText: '',
@@ -192,6 +224,7 @@ class TabSessionStore {
       if (internals.chatId) endChat(internals.chatId, options);
     }
     clearSessionToolPermissions(tabId);
+    releaseUnusedPreviews(this.getState(tabId), EMPTY_TAB_SESSION);
     const existed = this.states.delete(tabId);
     this.internals.delete(tabId);
     if (existed) this.emit();
