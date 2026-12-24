@@ -1,0 +1,204 @@
+/**
+ * Copyright 2026 Google LLC
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { isSurveyDeployment, parseSurveyDeployments } from '../../shared/survey123Deployments.ts';
+import { namedPhotoQuestion, routeImageIntent } from '../../extension/sidepanel/services/imageIntent.js';
+import { buildToolDecls } from '../../extension/sidepanel/services/toolEncoder.js';
+import {
+  prepareSurveyPhoto, readSurveySnapshot, surveyPhotoConsent, surveyPhotoReceipt, surveyPhotoTool,
+  surveyToolPairs, writeSurveyPhoto,
+} from '../../extension/sidepanel/services/survey123ImageAdapter.js';
+import { photoField, surveyInput, surveyTools, surveyValue } from '../survey123Fixtures.js';
+import { makeImage, paddedPng } from '../imageFixtures.js';
+import type { AttachmentSummary } from '../../extension/sidepanel/types/index.js';
+
+test('Survey123 compatibility is opt-in per HTTPS origin and optional segment prefix', () => {
+  const allow = parseSurveyDeployments('https://one.invalid:8443/forms/a, https://two.invalid');
+  const matches = (url: string) => isSurveyDeployment(allow, new URL(url));
+  for (const url of ['https://one.invalid:8443/forms/a', 'https://one.invalid:8443/forms/a/photo', 'https://two.invalid/other']) {
+    assert.equal(matches(url), true);
+  }
+  for (const url of ['https://one.invalid/forms/a', 'http://one.invalid:8443/forms/a', 'https://other.invalid:8443/forms/a',
+    'https://one.invalid:8443/forms/ab', 'https://one.invalid:8443/forms/a/%252e%252e/other']) assert.equal(matches(url), false);
+  assert.equal(isSurveyDeployment(parseSurveyDeployments(), new URL('https://two.invalid')), false);
+  for (const config of ['http://one.invalid', 'https://*.invalid', 'https://x.invalid/a?b=c',
+    'https://user@x.invalid', 'https://x.invalid/a/../b', 'https://x.invalid/a%2fb']) {
+    assert.throws(() => parseSurveyDeployments(config), /exact HTTPS/);
+  }
+});
+
+test('only the complete Survey123 union and an empty read-only lookup in the same frame form a candidate', () => {
+  assert.deepEqual(surveyToolPairs(surveyTools).map(({ frameId }) => frameId), [0]);
+  const [writer, reader] = surveyTools;
+  for (const readers of [[], [{ ...reader, frameId: 3 }], [{ ...reader, readOnlyHint: false }],
+    [{ ...reader, consequentialHint: true }], [{ ...reader, inputSchema: { type: 'object', required: ['image'] } }]]) {
+    assert.deepEqual(surveyToolPairs([writer, ...readers]), []);
+  }
+  for (const change of ['three-fields', 'duplicate-image', 'no-path', 'different-mime']) {
+    const schema = structuredClone(surveyInput);
+    const item = schema.properties.answers.items;
+    if (change === 'three-fields') item.properties.value.oneOf = [{ ...surveyValue, required: ['name', 'mediaType', 'data'] }];
+    if (change === 'duplicate-image') item.properties.value.oneOf.push(surveyValue);
+    if (change === 'no-path') item.required = ['value'];
+    if (change === 'different-mime') item.properties.value.oneOf = [{
+      ...surveyValue, properties: { ...surveyValue.properties, mediaType: { enum: ['image/svg+xml'] } },
+    }];
+    assert.deepEqual(surveyToolPairs([{ ...writer, inputSchema: schema }, reader]), [], change);
+  }
+  assert.equal(buildToolDecls(surveyTools).length, 4);
+  assert.deepEqual(buildToolDecls(surveyTools, [{ id: 'att_test', name: 'a.png' }], true), [],
+    'unmarked unions do not become generic image fields');
+});
+
+test('the quoted Chinese photo-field request selects file-only; extracting text or submitting a survey does not use that shortcut', () => {
+  const photo = { id: 'att_local', name: 'selected.png', size: 20 };
+  const text = '把这张图片填写到“路灯整体照片”这一题中';
+  assert.equal(namedPhotoQuestion(text), '路灯整体照片');
+  assert.deepEqual(routeImageIntent(text, [photo], [photo.id]), { kind: 'ready', choice: { mode: 'submit', ids: [photo.id] } });
+  for (const other of ['把图片中的文字填写到“路灯整体照片”这一题中', `${text}，并提交调查`, `不要${text}`]) {
+    assert.equal(namedPhotoQuestion(other), undefined);
+  }
+});
+
+test('only literal ordinary writable Image questions are offered, not repeats, notes, stale forms or inferred paths', () => {
+  const snapshot = { formSessionId: 'session', questions: [{ kind: 'page', questions: [{ kind: 'group', questions: [
+    photoField, { ...photoField, path: '/disabled', enabled: false }, { ...photoField, path: '/readonly', readOnly: true },
+    { ...photoField, path: '/camera-only', canFill: false }, { ...photoField, path: '/signature', type: 'esriQuestionTypeSignature' },
+    { ...photoField, path: '/repeat/field', repeat: { instanceId: 'row' } }, { ...photoField, path: undefined },
+    { kind: 'repeat', instances: [{ questions: [photoField] }] }, { kind: 'note', questions: [photoField] },
+  ] }] }] };
+  for (const raw of [snapshot, JSON.stringify(snapshot), { structuredContent: snapshot },
+    JSON.stringify({ content: [{ type: 'text', text: JSON.stringify(snapshot) }] })]) {
+    assert.deepEqual(readSurveySnapshot(raw), { formSessionId: 'session', questions: [{ label: photoField.label, path: photoField.path }] });
+  }
+  for (const raw of [null, {}, { ...snapshot, formSessionId: '' }, { ...snapshot, writeUnavailableReason: 'read-only' },
+    { ...snapshot, questions: [photoField, photoField] }, { isError: true, structuredContent: snapshot }]) {
+    assert.throws(() => readSurveySnapshot(raw), /No image was sent/);
+  }
+});
+
+test('business receipts require positive per-question evidence and distinguish occupied or busy from unknown', () => {
+  const row = { path: photoField.path, status: 'applied', validation: 'valid', mutation: 'modified' };
+  const result = { formSessionId: 'session', status: 'completed', results: [row] };
+  const outcome = (raw: unknown) => surveyPhotoReceipt(raw, photoField.path, 'session');
+  assert.equal(outcome(JSON.stringify({ content: [{ type: 'text', text: JSON.stringify(result) }] })), 'filled');
+  const refused = { status: 'failed', results: [{ ...row, status: 'rejected', mutation: 'not_modified', code: 'IMAGE_NOT_EMPTY_OR_BUSY' }] };
+  assert.equal(outcome(refused), 'occupied');
+  assert.equal(outcome({ isError: true, structuredContent: refused }), 'occupied');
+  assert.equal(outcome({ status: 'confirmation_required', results: [{
+    path: row.path, status: 'confirmation_required', mutation: 'not_modified', code: 'OVERWRITE_CONFIRMATION_REQUIRED',
+  }] }), 'occupied');
+  assert.equal(outcome({ status: 'failed', results: [{ path: row.path, status: 'rejected', mutation: 'not_modified' }] }), 'rejected');
+  for (const raw of [{ ok: true }, null, 'not JSON', { ...result, formSessionId: 'stale' }, { ...result, status: 'partial' },
+    { ...result, results: [{ ...row, path: '/other' }] }, { ...result, results: [{ ...row, validation: 'invalid' }] },
+    { ...result, results: [row, row] }, { isError: true, structuredContent: result }]) assert.equal(outcome(raw), 'unknown');
+  assert.equal(surveyPhotoReceipt(result, row.path, 'session', { type: 'number' }), 'unknown');
+});
+
+test('adapter verifies the receiving frame and same form, enforces original limits, and never follows a changed document', async () => {
+  const topUrl = 'https://host.invalid/surveys/a';
+  const frameUrl = 'https://embedded.invalid:8443/forms/a/photo';
+  const deployments = parseSurveyDeployments('https://host.invalid/surveys,https://embedded.invalid:8443/forms/a');
+  const pairs = surveyToolPairs(surveyTools.map((tool) => ({ ...tool, frameId: 8 })));
+  const image = await makeImage('png', 2048, 1);
+  const padded = paddedPng(image, 1024 * 1024);
+  const blob = new Blob([Buffer.from(padded.data, 'base64')], { type: image.mediaType });
+  const file: AttachmentSummary = { id: `att_${crypto.randomUUID()}`, name: image.name, size: 80,
+    preview: { url: 'blob:local-preview', width: 100, height: 1 },
+    localImage: { original: blob, width: 2048, height: 1, mediaType: image.mediaType } };
+  const savedChrome = Object.getOwnPropertyDescriptor(globalThis, 'chrome');
+  const savedBitmap = Object.getOwnPropertyDescriptor(globalThis, 'createImageBitmap');
+  const frame = { url: frameUrl, documentId: 'frame-doc', errorOccurred: false, documentLifecycle: 'active' };
+  const top = { ...frame, url: topUrl, documentId: 'top-doc' };
+  const form = { formSessionId: 'fixture-session', questions: [photoField] };
+  const messages: Array<{ action: string; name: string; inputArgs: Record<string, unknown> }> = [];
+  Object.defineProperty(globalThis, 'chrome', { configurable: true, value: {
+    webNavigation: { getFrame: async ({ frameId }: { frameId: number }) => frameId === 0 ? top : frame },
+    runtime: { onMessage: { addListener() {}, removeListener() {} } },
+    tabs: { sendMessage: async (tabId: number, msg: typeof messages[number], options: chrome.tabs.MessageSendOptions) => {
+      assert.equal(tabId, 1);
+      assert.deepEqual(options, { frameId: 8, documentId: 'frame-doc' });
+      assert.equal(msg.action, 'EXECUTE_TOOL', 'no cross-document result lookup');
+      messages.push(msg);
+      if (msg.name === 'read_form') {
+        assert.deepEqual(msg.inputArgs, {});
+        return JSON.stringify(form);
+      }
+      return null;
+    } },
+  } });
+  let decoded = 0;
+  Object.defineProperty(globalThis, 'createImageBitmap', { configurable: true, value: async (source: Blob) => {
+    assert.equal(source, blob);
+    decoded++;
+    return { width: 2048, height: 1, close() {} };
+  } });
+  const signal = new AbortController().signal;
+  const prepare = (files = [file], allow = deployments) => prepareSurveyPhoto(pairs, allow, 1, files,
+    photoField.label, signal, async () => { throw new Error('a unique label needs no question picker'); });
+  let dispatches = 0;
+  const dispatch = () => { dispatches++; };
+  try {
+    for (const bad of [
+      { ...file, localImage: { ...file.localImage!, original: new Blob([blob, 'X']) } },
+      { ...file, localImage: { ...file.localImage!, width: 2049 } },
+    ]) await assert.rejects(prepare([bad]), /1 MiB and 2048/);
+    await assert.rejects(prepare([file, file]), /one retained original/);
+    assert.equal(await prepare([file], [deployments[1]]), undefined, 'an unapproved embedder must not activate the adapter');
+    for (const url of ['https://other.invalid/forms/a/photo', 'https://embedded.invalid/forms/a/photo',
+      'https://embedded.invalid:8443/forms/ab']) {
+      frame.url = url;
+      assert.equal(await prepare(), undefined);
+    }
+    frame.url = frameUrl;
+    assert.equal(messages.length, 0, 'no metadata or image call on an out-of-scope deployment');
+    const plan = await prepare();
+    assert.ok(plan);
+    assert.equal(surveyPhotoTool(plan).name, '_8_apply_answers');
+    const consent = surveyPhotoConsent(plan);
+    assert.equal(consent.origin, new URL(frameUrl).origin);
+    assert.equal(consent.originals?.[0].size, blob.size);
+    assert.ok(!JSON.stringify(consent).includes(image.data));
+    assert.equal(decoded, 0, 'preparation and consent do not encode or decode the original');
+    assert.equal(await writeSurveyPhoto(plan, signal, dispatch), 'unknown');
+    assert.equal(dispatches, 1);
+    assert.equal(decoded, 1);
+    const writes = () => messages.filter((message) => message.name === 'apply_answers');
+    assert.equal(writes().length, 1);
+    const args = writes()[0].inputArgs;
+    assert.equal(args.formSessionId, form.formSessionId);
+    assert.deepEqual(Object.keys(args).sort(), ['answers', 'formSessionId']);
+    assert.ok(Array.isArray(args.answers) && args.answers.length === 1);
+    assert.deepEqual(Object.keys(args.answers[0]).sort(), ['path', 'value']);
+    const sent = args.answers[0].value;
+    assert.deepEqual(Object.keys(sent).sort(), ['data', 'height', 'kind', 'mediaType', 'name', 'width']);
+    assert.ok(sent.data === padded.data && sent.width === 2048 && sent.height === 1);
+    assert.equal(args.answers[0].path, photoField.path);
+    for (const change of ['session', 'document', 'origin', 'top-document', 'question'] as const) {
+      const next = await prepare();
+      assert.ok(next);
+      if (change === 'session') form.formSessionId = 'changed';
+      if (change === 'document') frame.documentId = 'reloaded';
+      if (change === 'origin') frame.url = 'https://other.invalid/forms/a';
+      if (change === 'top-document') top.documentId = 'reloaded';
+      if (change === 'question') form.questions = [{ ...photoField, canFill: false }];
+      await assert.rejects(writeSurveyPhoto(next, signal, dispatch), /changed/);
+      frame.url = frameUrl;
+      frame.documentId = 'frame-doc';
+      top.documentId = 'top-doc';
+      form.formSessionId = 'fixture-session';
+      form.questions = [photoField];
+    }
+    assert.equal(writes().length, 1);
+    assert.equal(dispatches, 1);
+  } finally {
+    for (const [key, descriptor] of [['chrome', savedChrome], ['createImageBitmap', savedBitmap]] as const) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else Reflect.deleteProperty(globalThis, key);
+    }
+  }
+});

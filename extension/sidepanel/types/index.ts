@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import type { Attachment } from '../../../shared/attachments.ts';
+import type { Attachment, ImageAttachment, ImagePurpose, ImageSubmission } from '../../../shared/attachments.ts';
 
 export interface WebMCPTool {
   name: string;
@@ -42,6 +42,7 @@ export interface ChatTurnRequest {
   chatId?: string;
   message?: string;
   attachments?: Attachment[];
+  imageSubmission?: ImageSubmission;
   /** A successful earlier turn exists and must not be silently replaced after server eviction/restart. */
   resume?: boolean;
   /** Sticky for this conversation: file-sharing permission rules and no server payload logging. */
@@ -83,20 +84,59 @@ export interface AttachmentSummary {
   name: string;
   size: number;
   kind?: 'image';
+  use?: ImagePurpose | 'not-sent';
   preview?: { url: string; width: number; height: number };
+  /** Side-panel memory only. Never include this object in a model request. */
+  localImage?: { original: Blob; mediaType: ImageAttachment['mediaType']; width: number; height: number; vision?: Blob };
 }
 
 export type AttachmentDraft = AttachmentSummary & (
   | { status: 'reading' }
-  | { status: 'ready'; attachment: Attachment }
+  | { status: 'ready'; attachment?: Attachment }
   | { status: 'error'; error: string }
 );
+
+export interface ImageChoice {
+  mode: ImagePurpose;
+  ids: string[];
+  /** In a combined request these images go to the model; ids are the originals for the website. */
+  readIds?: string[];
+}
+
+export interface ImageQuestion {
+  key: string;
+  suggestedMode?: ImagePurpose;
+  images: AttachmentSummary[];
+  ids: string[];
+}
 
 export interface AttachmentToolConsent {
   /** Verified origin of the document that will receive the call, including iframe tools. */
   origin: string;
-  /** The full JSON parameters of this call, captured before asking for permission. */
+  /** The parameters to be sent. For original images the card shows a preview instead of Base64. */
   argumentsJson: string;
+  originals?: Array<{ field: string; name: string; size: number; previewUrl?: string }>;
+}
+
+export interface ToolDocumentGuard {
+  origin: string;
+  schema: Record<string, unknown>;
+  consequential: boolean;
+  /** A Survey123 lookup or write must never follow navigation to fetch a result. */
+  pinnedPath?: string;
+  requireReadOnly?: boolean;
+}
+
+export interface SurveyPhotoQuestion {
+  label: string;
+  path: string;
+}
+
+export interface PendingSurveyQuestion {
+  origin: string;
+  questions: SurveyPhotoQuestion[];
+  choose: (path: string) => void;
+  cancel: () => void;
 }
 
 /**

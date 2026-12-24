@@ -23,7 +23,8 @@ import {
 import { MAX_TOOL_RESPONSE_CHARS } from '../../extension/sidepanel/services/toolResults.js';
 import { DEFAULT_TOOL_ROUND_LIMITS, ToolRoundLimitError } from '../../extension/sidepanel/services/toolRoundLimits.js';
 import { type ChatTurnRequest, type WebMCPTool } from '../../extension/sidepanel/types/index.js';
-import { makeImage } from '../imageFixtures.js';
+import { makeImage, withPngChunk } from '../imageFixtures.js';
+import { photoField, surveyTools } from '../survey123Fixtures.js';
 
 const BOOK_TOOL: WebMCPTool = {
   name: 'book_table',
@@ -585,7 +586,10 @@ test('image previews remain alive while any draft or message owns them, then rel
   const revoke = URL.revokeObjectURL;
   t.mock.method(URL, 'revokeObjectURL', (url: string) => { revoked.push(url); revoke(url); });
   const url = URL.createObjectURL(new Blob([Buffer.from(image.data, 'base64')], { type: image.mediaType }));
-  const summary = { id: 'preview-1', name: image.name, size: 100, kind: 'image' as const, preview: { url, width: 8, height: 4 } };
+  const localImage = {
+    original: new Blob(['original-file']), vision: new Blob([new Uint8Array(100)]), mediaType: image.mediaType, width: 8, height: 4,
+  };
+  const summary = { id: 'preview-1', name: image.name, size: 100, kind: 'image' as const, preview: { url, width: 8, height: 4 }, localImage };
   const draft = { ...summary, status: 'ready' as const, attachment: image };
   try {
     tabSessions.update(1, { attachments: [draft] });
@@ -593,17 +597,104 @@ test('image previews remain alive while any draft or message owns them, then rel
     assert.deepEqual(revoked, [], 'sending transfers ownership to the user message');
     tabSessions.update(1, { attachments: [draft] });
     assert.equal(tabSessions.imageBytes(1), 100, 'a retried draft does not duplicate its preview allocation');
+    assert.equal(tabSessions.originalBytes(), localImage.original.size);
     tabSessions.update(1, { attachments: [] });
     assert.deepEqual(revoked, [], 'the message still owns the URL after removing the retry draft');
     tabSessions.resetChat(1, { onDevice: true });
     assert.deepEqual(revoked, [url]);
+    assert.equal(tabSessions.originalBytes(1), 0);
 
     const secondUrl = URL.createObjectURL(new Blob(['image']));
     tabSessions.update(2, { attachments: [{ ...draft, preview: { ...summary.preview, url: secondUrl } }] });
     tabSessions.remove(2, { onDevice: true });
     assert.deepEqual(revoked, [url, secondUrl]);
+    assert.equal(tabSessions.originalBytes(), 0);
   } finally {
     resetTabSessions();
+  }
+});
+
+test('metadata-only submission stops locally for unmarked tools, preview-only images and IDs from another tab', async () => {
+  resetTabSessions();
+  const backend = installBackend([]);
+  const image = await makeImage();
+  const id = `att_${crypto.randomUUID()}`;
+  const historyImage = { id, name: image.name, size: 10, kind: 'image' as const };
+  try {
+    const tab = readSession(1);
+    tab.setUserPrompt('Upload the image');
+    tabSessions.update(1, { tools: [BOOK_TOOL], messages: [{ id: 1, role: 'user', text: 'Read', attachments: [historyImage] }] });
+    await tab.handleSendPrompt();
+    assert.match(readSession(1).attachmentError ?? '', /original file is not available/);
+    tabSessions.update(1, { messages: [{ id: 1, role: 'user', text: 'Read', attachments: [{ ...historyImage, localImage: {
+      mediaType: image.mediaType, original: new Blob([Buffer.from(image.data, 'base64')]), width: 8, height: 4,
+    } }] }] });
+    await tab.handleSendPrompt();
+    assert.match(readSession(1).attachmentError ?? '', /No tool on this page/);
+    const other = readSession(2);
+    other.setUserPrompt(`Submit the original image ${id}`);
+    await other.handleSendPrompt();
+    assert.match(readSession(2).attachmentError ?? '', /no matching original image in this chat/);
+    assert.deepEqual(backend.requests, []);
+  } finally {
+    resetTabSessions();
+    backend.restore();
+  }
+});
+
+test('Survey123 rejects model-supplied paths and overwrite tokens, and consequential photo writes cannot use an existing grant', async (t) => {
+  resetTabSessions();
+  const browser = installTestChrome();
+  const previous = process.env.WEBMCP_SURVEY123_DEPLOYMENTS;
+  const origin = 'https://tab-1.example';
+  process.env.WEBMCP_SURVEY123_DEPLOYMENTS = `${origin},https://second.invalid:8443`;
+  const id = `att_${crypto.randomUUID()}`;
+  const image = await makeImage();
+  const backend = installBackend([
+    { functionCalls: [{ name: '_0_apply_answers', args: { attachmentId: id, path: '/different', overwriteToken: 'unwanted' } }] },
+    { text: 'Do not display an unsupported completion claim.' },
+    { functionCalls: [{ name: '_0_apply_answers', args: { attachmentId: id } }] }, { text: 'Claimed success.' },
+  ]);
+  const readNames: string[] = [];
+  t.mock.method(chrome.tabs, 'sendMessage', async (_tabId: number, msg: SentMessage['message']) => {
+    readNames.push(msg.name ?? '');
+    assert.equal(msg.name, 'read_form');
+    assert.deepEqual(msg.inputArgs, {});
+    return { formSessionId: 'fixture-session', questions: [photoField] };
+  });
+  let turn: Promise<void> | undefined;
+  try {
+    tabSessions.update(1, {
+      tools: surveyTools.map((tool) => ({ ...tool, consequentialHint: tool.name === 'apply_answers' })),
+      attachments: [{ id, name: image.name, kind: 'image', status: 'ready', size: 80, localImage: {
+        original: new Blob([Buffer.from(image.data, 'base64')], { type: image.mediaType }),
+        width: image.width, height: image.height, mediaType: image.mediaType,
+      } }],
+    });
+    applyToolPermissionDecision('allowUntilClose', { origin, verifiedOrigin: origin, toolName: 'apply_answers', tabId: 1 });
+    const tab = readSession(1, { sensitiveActionAlerts: false });
+    const prompt = 'Put this photo in the "Fixture photo" question';
+    tab.setUserPrompt(prompt);
+    await tab.handleSendPrompt();
+    assert.match(readSession(1).messages.at(-1)?.text ?? '', /No image was sent/);
+    tab.setUserPrompt(prompt);
+    turn = tab.handleSendPrompt();
+    await waitFor(() => readSession(1).pendingPermission !== null, 'irreversible photo consent despite stored grant');
+    const pending = readSession(1).pendingPermission!;
+    assert.equal(pending.consequential, true);
+    assert.equal(pending.allowUntilClose, undefined);
+    pending.deny();
+    await turn;
+    assert.match(readSession(1).messages.at(-1)?.text ?? '', /Permission denied/);
+    assert.deepEqual(readNames, ['read_form', 'read_form']);
+    assert.ok(!JSON.stringify(backend.requests).includes(image.data));
+  } finally {
+    resetTabSessions();
+    await turn;
+    backend.restore();
+    browser.restore();
+    if (previous === undefined) delete process.env.WEBMCP_SURVEY123_DEPLOYMENTS;
+    else process.env.WEBMCP_SURVEY123_DEPLOYMENTS = previous;
   }
 });
 
@@ -622,6 +713,60 @@ test('selecting an image in on-device mode reports the limitation without readin
   }
 });
 
+test('combined requests keep separate read and submit selections and honor existing site-tool grants, but not for consequential calls', async () => {
+  resetTabSessions();
+  const browser = installTestChrome();
+  const img = await makeImage();
+  const prepared = new Blob([Buffer.from(img.data, 'base64')], { type: img.mediaType });
+  const makeDraft = (name: string) => ({
+    id: `att_${crypto.randomUUID()}`, name, kind: 'image' as const, size: prepared.size, status: 'ready' as const,
+    preview: { url: URL.createObjectURL(prepared), width: img.width, height: img.height },
+    localImage: {
+      original: new Blob([Buffer.from(withPngChunk(img, 'tEXt', new TextEncoder().encode(`Title\0${name}`)).data, 'base64')]),
+      mediaType: img.mediaType, width: 8, height: 4, vision: prepared,
+    },
+  });
+  const front = makeDraft('front.png');
+  const back = makeDraft('back.png');
+  const tool: WebMCPTool = { name: 'evidence', inputSchema: { type: 'object', required: ['picture'], properties: {
+    picture: { type: 'object', 'x-webmcp-attachment': 'image' },
+  } } };
+  const reply = { functionCalls: [{ name: '_0_evidence', args: { picture: back.id } }] };
+  const backend = installBackend([reply, { text: 'Finished.' }, reply, { text: 'Denied.' }]);
+  let turn: Promise<void> | undefined;
+  try {
+    applyToolPermissionDecision('allowUntilClose', {
+      verifiedOrigin: 'https://tab-1.example', origin: 'https://tab-1.example', toolName: tool.name, tabId: 1,
+    });
+    tabSessions.update(1, { tools: [tool], attachments: [front, back] });
+    const tab = readSession(1, { sensitiveActionAlerts: false });
+    tab.setUserPrompt('Read front.png and upload back.png');
+    turn = tab.handleSendPrompt();
+    await waitFor(() => executionsIn(browser).length > 0 || readSession(1).pendingPermission !== null, 'existing grant or prompt');
+    assert.equal(readSession(1).pendingPermission, null);
+    await turn;
+    assert.deepEqual(backend.requests[0].attachments, [{ ...img, name: front.name }]);
+    assert.deepEqual(backend.requests[0].imageSubmission, { mode: 'both', files: [{ id: back.id, name: back.name }] });
+    const data = Buffer.from(await back.localImage.original.arrayBuffer()).toString('base64');
+    assert.deepEqual(executionsIn(browser)[0].message.inputArgs, { picture: { name: back.name, mediaType: img.mediaType, data } });
+    assert.ok(!JSON.stringify(backend.requests).includes(data));
+    tabSessions.update(1, { tools: [{ ...tool, consequentialHint: true }] });
+    tab.setUserPrompt('Upload back.png');
+    turn = tab.handleSendPrompt();
+    await waitFor(() => readSession(1).pendingPermission !== null, 'consequential original-file consent');
+    assert.equal(readSession(1).pendingPermission!.allowUntilClose, undefined);
+    readSession(1).pendingPermission!.deny();
+    await turn;
+    assert.equal(executionsIn(browser).length, 1);
+    assert.equal(backend.requests[2].attachments, undefined);
+  } finally {
+    resetTabSessions();
+    await turn;
+    backend.restore();
+    browser.restore();
+  }
+});
+
 test('invalid model tool calls show an actionable error and keep image drafts without running or retrying page actions', async (t) => {
   t.mock.method(console, 'error', () => {});
   resetTabSessions();
@@ -637,11 +782,11 @@ test('invalid model tool calls show an actionable error and keep image drafts wi
       attachments: [{ id: 'image-draft', name: image.name, size: 100, kind: 'image', status: 'ready', attachment: image }],
     });
     const tab = readSession(1);
-    tab.setUserPrompt('Use the image on the page');
+    tab.setUserPrompt('Read the image and fill in the fields');
     await tab.handleSendPrompt();
     assert.equal(readSession(1).messages.at(-1)?.text, message);
     assert.equal(readSession(1).attachments[0].status, 'ready');
-    assert.equal(readSession(1).userPrompt, 'Use the image on the page');
+    assert.equal(readSession(1).userPrompt, 'Read the image and fill in the fields');
     assert.equal(tabSessions.getInternals(1).hasModelHistory, false);
     assert.equal(backend.requests.length, 1, 'no automatic retry of the task');
     assert.deepEqual(executionsIn(browser), []);

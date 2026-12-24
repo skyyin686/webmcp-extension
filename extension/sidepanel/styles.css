@@ -1046,6 +1046,26 @@ main {
   object-fit: contain;
 }
 
+.image-choice fieldset {
+  min-width: 0;
+  width: 100%;
+  margin: 0;
+  padding: 6px;
+  border: 1px solid var(--color-outline);
+}
+.image-choice label,
+.original-image-consent div {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px;
+  overflow-wrap: anywhere;
+}
+.image-choice label img,
+.original-image-consent img {
+  object-fit: contain;
+}
+
 .attachment__thumbnail:focus-visible {
   outline: 2px solid var(--color-primary);
 }
@@ -1817,6 +1837,7 @@ main {
 
 /* The lesser-used choice, so it sits below the pair and is drawn more quietly. */
 .tool-permission-card__btn--always,
+.tool-permission-card__btn--question,
 .tool-permission-card__btn--until-close {
   width: 100%;
   flex: none;
@@ -1831,11 +1852,13 @@ main {
 }
 
 .tool-permission-card__btn--always:hover,
+.tool-permission-card__btn--question:hover,
 .tool-permission-card__btn--until-close:hover {
   background-color: var(--color-surface-container);
 }
 
 .tool-permission-card__btn--always:active,
+.tool-permission-card__btn--question:active,
 .tool-permission-card__btn--until-close:active {
   background-color: var(--color-outline);
 }

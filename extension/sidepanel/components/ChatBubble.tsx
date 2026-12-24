@@ -12,7 +12,8 @@ import {
 } from './AllowToolPermissionCard.js';
 import { ToolCheckpointCard, type ToolCheckpointCardProps } from './ToolCheckpointCard.js';
 import { AttachmentList } from './AttachmentList.js';
-import type { AttachmentDraft } from '../types/index.js';
+import { ImageChoiceCard, type ImageChoiceProps } from './ImageChoiceCard.js';
+import type { AttachmentDraft, PendingSurveyQuestion } from '../types/index.js';
 
 export interface ChatBubbleProps {
   showTab?: boolean;
@@ -23,6 +24,8 @@ export interface ChatBubbleProps {
   onRemoveAttachment?: (id: string) => void;
   attachmentError?: string | null;
   attachmentNotice?: string;
+  imageChoice?: ImageChoiceProps;
+  surveyQuestion?: PendingSurveyQuestion | null;
   permissionProps?: AllowToolPermissionCardProps | null;
   /** Asks whether the agent may keep using tools, in the same place as a permission prompt. */
   checkpointProps?: ToolCheckpointCardProps | null;
@@ -43,12 +46,14 @@ export function ChatBubble({
   onRemoveAttachment,
   attachmentError,
   attachmentNotice,
+  imageChoice,
+  surveyQuestion,
   permissionProps = null,
   checkpointProps = null,
 }: ChatBubbleProps) {
   const classNames = ['chat-bubble'];
   if (showTab) classNames.push('chat-bubble--with-tab');
-  if (permissionProps || checkpointProps) classNames.push('chat-bubble--permission');
+  if (permissionProps || checkpointProps || imageChoice || surveyQuestion) classNames.push('chat-bubble--permission');
 
   return (
     <div className={classNames.join(' ')}>
@@ -57,6 +62,18 @@ export function ChatBubble({
         <AllowToolPermissionCard {...permissionProps} />
       ) : checkpointProps ? (
         <ToolCheckpointCard {...checkpointProps} />
+      ) : imageChoice ? (
+        <ImageChoiceCard key={imageChoice.question.key} {...imageChoice} />
+      ) : surveyQuestion ? (
+        <section className="tool-permission-card" aria-label="Choose a survey photo question">
+          <h3 className="tool-permission-card__title">Choose the photo question</h3>
+          <p className="tool-permission-card__subtitle">The photo is still selected. Choose a field on {surveyQuestion.origin}. No image has been sent.</p>
+          {surveyQuestion.questions.map(({ label, path }) => (
+            <button key={path} type="button" className="tool-permission-card__btn tool-permission-card__btn--question"
+              onClick={() => surveyQuestion.choose(path)}>{label} ({path})</button>
+          ))}
+          <button type="button" className="tool-permission-card__btn" onClick={surveyQuestion.cancel}>Cancel</button>
+        </section>
       ) : (
         <div
           className="chat-bubble__input-field"

@@ -12,14 +12,22 @@ import {
   useSyncExternalStore,
 } from 'react';
 import { formatErrorMessage } from '../services/backendBridge.js';
-import { readAttachment } from '../services/attachments.js';
+import { readAttachment, visionAttachment } from '../services/attachments.js';
+import { namedPhotoQuestion, requestsMissingImage, routeImageIntent } from '../services/imageIntent.js';
 import {
-  AttachmentValidationError, isImageAttachment, MAX_CHAT_IMAGE_BYTES, ON_DEVICE_IMAGE_NOTICE,
-  validateAttachmentFile, validateAttachmentSelection,
+  prepareSurveyPhoto, surveyPhotoConsent, surveyPhotoTool, surveyReceiptText, surveyToolPairs,
+  verifySurveyDocument, writeSurveyPhoto,
+} from '../services/survey123ImageAdapter.js';
+import { parseSurveyDeployments } from '../../../shared/survey123Deployments.ts';
+import { bindOriginalImages, consentOriginals, describeImageArguments, imageToolContract, materializeOriginalImages } from '../services/imageToolArguments.js';
+import {
+  AttachmentValidationError, isImageAttachment, MAX_ATTACHMENTS, MAX_CHAT_IMAGE_BYTES, MAX_CHAT_ORIGINAL_BYTES,
+  MAX_PANEL_ORIGINAL_BYTES, ON_DEVICE_IMAGE_NOTICE, validateAttachmentFile, validateAttachmentSelection,
+  type Attachment, type ImageSubmission,
 } from '../../../shared/attachments.ts';
 import { endChat, getSpotlighting, sendChatTurn } from '../services/chatBridge.js';
 import { executeTabTool, getChrome, getTabInfo, getToolExecutionTarget, requestTabTools, ToolError, type ToolExecutionTarget } from '../services/extensionBridge.js';
-import { tabSessions } from '../services/tabSessionStore.js';
+import { chatImages, tabSessions } from '../services/tabSessionStore.js';
 import { buildToolDecls, decodeToolName } from '../services/toolEncoder.js';
 import {
   applyToolPermissionDecision,
@@ -31,6 +39,7 @@ import {
   needsToolPermission,
   originOfUrl,
   type ToolPermissionDecision,
+  type ToolPermissionQuery,
 } from '../services/toolPermissions.js';
 import {
   applySpotlighting,
@@ -42,11 +51,16 @@ import { DEFAULT_TOOL_ROUND_LIMITS, ToolRoundLimitError, type ToolRoundLimits } 
 import {
   type ActivityEntry,
   type AttachmentDraft,
+  type AttachmentSummary,
+  type AttachmentToolConsent,
+  type ImageChoice,
+  type ImageQuestion,
   type ChatMessage,
   type ChatTurnRequest,
   type ChatTurnResponse,
   type PendingToolCheckpoint,
   type PendingToolPermission,
+  type PendingSurveyQuestion,
   UserFacingError,
   type WebMCPTool,
 } from '../types/index.js';
@@ -75,6 +89,9 @@ export interface UseAgentSessionReturn {
   attachments: AttachmentDraft[];
   attachmentError: string | null;
   attachmentChat: boolean;
+  imageQuestion: ImageQuestion | null;
+  chooseImages: (key: string, choice: ImageChoice) => Promise<void>;
+  cancelImageQuestion: () => void;
   handleAddAttachments: (files: File[]) => Promise<void>;
   handleRemoveAttachment: (id: string) => void;
   messages: ChatMessage[];
@@ -85,6 +102,7 @@ export interface UseAgentSessionReturn {
   anyBusy: boolean;
   activityLog: ActivityEntry[];
   pendingPermission: PendingToolPermission | null;
+  pendingSurveyQuestion: PendingSurveyQuestion | null;
   /** Set while the agent waits for the user to let it keep using tools. */
   pendingCheckpoint: PendingToolCheckpoint | null;
   handleSendPrompt: () => Promise<void>;
@@ -159,13 +177,17 @@ function waitForAnswer<T>(
       resolve(answerOnStop);
       return;
     }
+    let answered = false;
     const onAbort = () => {
+      answered = true;
       hide();
       resolve(answerOnStop);
     };
     signal.addEventListener('abort', onAbort, { once: true });
 
     show((value) => () => {
+      if (answered) return;
+      answered = true;
       signal.removeEventListener('abort', onAbort);
       hide();
       resolve(value);
@@ -206,6 +228,15 @@ function askToolPermission(
       }),
     () => tabSessions.update(tabId, { pendingPermission: null })
   );
+}
+
+function decideTool(query: ToolPermissionQuery, tool: WebMCPTool, signal: AbortSignal, details?: AttachmentToolConsent) {
+  if (!needsToolPermission(query)) return undefined;
+  return askToolPermission(query.tabId, signal, {
+    toolName: tool.name, toolDescription: tool.description, origin: query.origin || undefined,
+    consequential: tool.consequentialHint === true, attachmentConsent: details,
+    canAllowAlways: isGrantEligible(query), canAllowUntilClose: isPanelGrantEligible(query),
+  });
 }
 
 /**
@@ -329,6 +360,7 @@ export function useAgentSession(
       if (activeTabId == null) return;
       tabSessions.update(activeTabId, (previous) => ({
         userPrompt: typeof value === 'function' ? value(previous.userPrompt) : value,
+        imageQuestion: null,
       }));
     },
     [activeTabId]
@@ -355,19 +387,28 @@ export function useAgentSession(
     }
 
     const drafts: AttachmentDraft[] = files.map((file) => ({
-      id: crypto.randomUUID(), name: file.name, size: file.size, status: 'reading',
+      id: `att_${crypto.randomUUID()}`, name: file.name, size: file.size, status: 'reading',
       ...(validateAttachmentFile(file.name, file.size).startsWith('image/') && { kind: 'image' as const }),
     }));
-    tabSessions.update(tabId, { attachments: [...existing, ...drafts], attachmentError: null });
+    tabSessions.update(tabId, { attachments: [...existing, ...drafts], attachmentError: null, imageQuestion: null });
     for (const [index, file] of files.entries()) {
       const draft = drafts[index];
       if (!tabSessions.getState(tabId).attachments.some((item) => item.id === draft.id)) continue;
       let completed: AttachmentDraft;
       try {
         const prepared = await readAttachment(file);
-        if (prepared.preview && tabSessions.imageBytes(tabId) + prepared.size > MAX_CHAT_IMAGE_BYTES) {
+        if (prepared.localImage && (tabSessions.originalBytes(tabId) + prepared.localImage.original.size > MAX_CHAT_ORIGINAL_BYTES ||
+            tabSessions.originalBytes() + prepared.localImage.original.size > MAX_PANEL_ORIGINAL_BYTES)) {
+          if (prepared.preview) URL.revokeObjectURL(prepared.preview.url);
+          throw new AttachmentValidationError('Original images can use 32 MiB per chat and 64 MiB per panel. Remove images or reset an image chat.');
+        }
+        const local = prepared.localImage;
+        if (local?.vision && prepared.preview && tabSessions.imageBytes(tabId) + local.vision.size > MAX_CHAT_IMAGE_BYTES) {
+          // Exhausting the vision budget must not block a file-only submission.
           URL.revokeObjectURL(prepared.preview.url);
-          throw new AttachmentValidationError('Images in one chat must total 16 MiB or less. Start a new chat to attach more images.');
+          local.vision = undefined;
+          prepared.preview = { url: URL.createObjectURL(local.original), width: local.width, height: local.height };
+          prepared.size = local.original.size;
         }
         completed = { ...draft, ...prepared, status: 'ready' };
       } catch (error) {
@@ -392,6 +433,7 @@ export function useAgentSession(
     tabSessions.update(activeTabId, (previous) => ({
       attachments: previous.attachments.filter((file) => file.id !== id),
       attachmentError: null,
+      imageQuestion: null,
     }));
   }, [activeTabId]);
 
@@ -421,7 +463,7 @@ export function useAgentSession(
   }, [activeTabId]);
 
   // Main prompt sending logic via backend
-  const handleSendPrompt = useCallback(async () => {
+  const handleSendPrompt = useCallback(async (answer?: { key: string; choice: ImageChoice }) => {
     // The tab is pinned for the whole turn. Everything below writes to it and
     // runs tools against it, however many times the user switches tabs while
     // it is working.
@@ -437,12 +479,68 @@ export function useAgentSession(
       tabSessions.update(tabId, { attachmentError: 'Wait for the files to finish reading, or remove any failed attachments.' });
       return;
     }
-    const attachments = state.attachments.flatMap((file) => file.status === 'ready' ? [file.attachment] : []);
-    if (onDeviceModelRef.current && attachments.some(isImageAttachment)) {
+    const ready = state.attachments.flatMap((file) => file.status === 'ready' && file.attachment ? [file.attachment] : []);
+    const images = chatImages(state);
+    const drafts = state.attachments.filter((file) => file.kind === 'image');
+    if (!images.length && requestsMissingImage(textToSend)) {
+      tabSessions.update(tabId, { attachmentError: 'There is no matching original image in this chat. Attach the file to this tab.' });
+      return;
+    }
+    if (onDeviceModelRef.current && (images.length || ready.some(isImageAttachment))) {
       tabSessions.update(tabId, { attachmentError: ON_DEVICE_IMAGE_NOTICE });
       return;
     }
-    const attachmentChat = state.attachmentChat || attachments.length > 0;
+    let choice: ImageChoice | undefined;
+    if (answer) {
+      if (answer.key !== state.imageQuestion?.key) return;
+      tabSessions.update(tabId, { imageQuestion: null });
+      choice = answer.choice;
+    } else if (images.length) {
+      const route = routeImageIntent(textToSend, images, drafts.map((file) => file.id));
+      if (route.kind === 'ask') {
+        tabSessions.update(tabId, { attachmentError: null, imageQuestion: {
+          key: crypto.randomUUID(), images, ids: route.ids, suggestedMode: route.suggestedMode,
+        } });
+        return;
+      }
+      choice = route.choice;
+    }
+    const resolveSelection = (ids: string[]) => {
+      const selected: AttachmentSummary[] = [];
+      for (const id of ids) {
+        const image = images.find((file) => file.id === id);
+        if (!image || selected.includes(image) || selected.length >= MAX_ATTACHMENTS) return [];
+        selected.push(image);
+      }
+      return selected;
+    };
+    const selected = choice ? resolveSelection(choice.ids) : [];
+    const visionFiles = choice?.mode === 'both' && choice.readIds ? resolveSelection(choice.readIds) : selected;
+    if (choice && (!selected.length || !visionFiles.length || new Set([...selected, ...visionFiles]).size > MAX_ATTACHMENTS)) {
+      tabSessions.update(tabId, { attachmentError: 'Choose one to three distinct images from this chat.' });
+      return;
+    }
+    const submitFiles = choice && choice.mode !== 'read' ? selected : [];
+    const submission: ImageSubmission | undefined = choice && choice.mode !== 'read'
+      ? { mode: choice.mode, files: submitFiles.map(({ id, name }) => ({ id, name })) } : undefined;
+    if (submission && submitFiles.some((file) => !file.localImage)) {
+      tabSessions.update(tabId, { attachmentError: 'The original file is not available in this chat. Attach it again to submit it.' });
+      return;
+    }
+    const hasMarkedTool = !!submission && buildToolDecls(state.tools, submission.files, true).length > 0;
+    const requestedQuestion = namedPhotoQuestion(textToSend);
+    const surveyPairs = submission?.mode === 'submit' && (!hasMarkedTool || requestedQuestion)
+      ? surveyToolPairs(state.tools) : [];
+    if (submission && !hasMarkedTool && !surveyPairs.length) {
+      tabSessions.update(tabId, { attachmentError: 'No tool on this page declares an original image field. No image was sent.' });
+      return;
+    }
+    const deployments = surveyPairs.length ? parseSurveyDeployments(process.env.WEBMCP_SURVEY123_DEPLOYMENTS ?? '') : [];
+    if (surveyPairs.length && !deployments.length && !hasMarkedTool) {
+      tabSessions.update(tabId, { attachmentError: 'This form uses the Survey123 photo contract. Configure its HTTPS deployment in WEBMCP_SURVEY123_DEPLOYMENTS and rebuild. No image was sent.' });
+      return;
+    }
+    const attachmentChat = state.attachmentChat || state.attachments.length > 0 || !!submission;
 
     // The browser holds a single on-device session, so two tabs cannot be
     // mid-turn on it at once. Saying so beats quietly wrecking both.
@@ -467,6 +565,18 @@ export function useAgentSession(
     let turnTabId = tabId;
     const startOrigin = originRef.current;
     const toolsView = toolsViewFor(() => turnTabId);
+    const usedOriginals = new Set<string>();
+    let declaredSchemas = new Map<string, string>();
+    const declareTools = () => {
+      const tools = toolsView.current;
+      if (!submission) return buildToolDecls(tools);
+      if (submission.mode === 'submit' && usedOriginals.size) {
+        declaredSchemas.clear();
+        return [];
+      }
+      declaredSchemas = new Map(tools.map((tool) => [`_${tool.frameId ?? 0}_${tool.name}`, JSON.stringify(tool.inputSchema)]));
+      return buildToolDecls(tools, submission?.files, submission?.mode === 'submit');
+    };
     const currentOrigin = () => {
       const tabState = tabSessions.getState(turnTabId);
       if (tabState.origin || tabState.domain) return tabState.origin;
@@ -509,26 +619,35 @@ export function useAgentSession(
     const limits = toolRoundLimitsRef.current;
     // Tool-call attempts, including errors, but not calls refused before dispatch.
     let attemptedCalls = 0;
+    const deliveredOriginals = new Set<string>();
 
     internals.turnLogs = [];
     if (!internals.chatId) {
       internals.chatId = crypto.randomUUID();
     }
+    const messageFiles = new Map<string, AttachmentSummary>(state.attachments.map((file) => [file.id, file]));
+    for (const image of [...visionFiles, ...submitFiles]) messageFiles.set(image.id, image);
     tabSessions.update(tabId, (previous) => ({
       busy: true,
       userPrompt: '',
       attachments: [],
       attachmentError: null,
       attachmentChat,
+      imageQuestion: null,
       pendingPermission: null,
       pendingCheckpoint: null,
       activityLog: [],
       messages: [...previous.messages, {
         id: generateId(), role: 'user', text: textToSend,
-        ...(attachments.length > 0 && {
-          attachments: state.attachments.map(({ id, name, size, kind, preview }) => ({
-            id, name, size, ...(kind && { kind }), ...(preview && { preview }),
-          })),
+        ...(messageFiles.size > 0 && {
+          attachments: [...messageFiles.values()].map(({ id, name, size, kind, preview, localImage }): AttachmentSummary => {
+            const read = submission?.mode !== 'submit' && visionFiles.some((file) => file.id === id);
+            const submit = submitFiles.some((file) => file.id === id);
+            return {
+              id, name, size, ...(kind && { kind }), ...(preview && { preview }), ...(localImage && { localImage }),
+              ...(kind === 'image' || submission?.mode === 'submit' ? { use: read ? submit ? 'both' : 'read' : submit ? 'submit' : 'not-sent' } : {}),
+            };
+          }),
         }),
       }],
     }));
@@ -556,8 +675,21 @@ export function useAgentSession(
       const entry = logActivity(name);
       // Explicit frameId from the tool call takes precedence over fallback tool metadata.
       const toolFrameId = frameId ?? targetTool.frameId ?? 0;
+      let dispatchedOriginal = false;
       try {
         const inputArgs = attachmentChat ? structuredClone(call.args) : call.args;
+        const schema = targetTool.inputSchema ?? { type: 'object', properties: {} };
+        const contract = imageToolContract(schema, submission?.files ?? []);
+        if (!contract.parameters || (submission?.mode === 'submit' && !contract.fields.length)) {
+          throw new UserFacingError('This tool is not available for this image request. No file was sent.');
+        }
+        const bindings = bindOriginalImages(contract.fields, inputArgs, submitFiles, usedOriginals);
+        if (submission?.mode === 'submit' && !bindings.length) {
+          throw new UserFacingError('This call did not reference a selected image in a declared image field. No file was sent.');
+        }
+        if (bindings.length && (turnTabId !== tabId || declaredSchemas.get(call.name) !== JSON.stringify(schema))) {
+          throw new UserFacingError('The target tool changed. Request the image submission again. No file was sent.');
+        }
         const basePermissionQuery = {
           sensitiveActionAlerts: sensitiveActionAlertsRef.current,
           origin: currentOrigin(),
@@ -584,21 +716,16 @@ export function useAgentSession(
         const origin = target?.origin ?? basePermissionQuery.origin;
         const permissionQuery = { ...basePermissionQuery, origin, verifiedOrigin: target?.origin };
 
-        if (needsToolPermission(permissionQuery)) {
-          const decision = await askToolPermission(tabId, signal, {
-            toolName: targetTool.name,
-            toolDescription: targetTool.description,
-            origin: origin || undefined,
-            consequential: targetTool.consequentialHint === true,
-            ...(attachmentChat && target && {
-              attachmentConsent: { origin: target.origin, argumentsJson: JSON.stringify(inputArgs, null, 2) },
-            }),
-            canAllowAlways: isGrantEligible(permissionQuery),
-            canAllowUntilClose: isPanelGrantEligible(permissionQuery),
-          });
-          if (signal.aborted) return null;
+        const decision = await decideTool(permissionQuery, targetTool, signal, attachmentChat && target ? {
+          origin: target.origin, argumentsJson: bindings.length
+            ? describeImageArguments(inputArgs, bindings) : JSON.stringify(inputArgs, null, 2),
+          ...(bindings.length > 0 && { originals: consentOriginals(bindings) }),
+        } : undefined);
+        if (signal.aborted) return null;
+        if (decision) {
 
           if (decision === 'deny') {
+            for (const { image } of bindings) usedOriginals.add(image.id);
             completeActivity(entry);
             return toolResponse(call, { error: 'User denied permission to execute this tool.' });
           }
@@ -613,16 +740,23 @@ export function useAgentSession(
             completeActivity(entry);
             return toolResponse(call, { error: 'Page origin changed before tool execution was approved.' });
           }
-          applyToolPermissionDecision(decision, permissionQuery);
         }
 
         // Security Note: This is where you might utilize a critic to check that the
         // tool call and parameters align with the user's intent before execution.
         let movedToNewTab = false;
+        const pageArgs = bindings.length ? await materializeOriginalImages(inputArgs, bindings, schema, signal) : inputArgs;
+        if (signal.aborted) return null;
+        if (decision) applyToolPermissionDecision(decision, permissionQuery);
+        for (const { image } of bindings) usedOriginals.add(image.id);
+        dispatchedOriginal = bindings.length > 0;
         attemptedCalls++;
-        const rawRes = await executeTabTool(name, inputArgs, toolFrameId, turnTabId, {
+        const rawRes = await executeTabTool(name, pageArgs, toolFrameId, turnTabId, {
           ...(target && { documentId: target.documentId }),
           ...(attachmentChat && { privateContent: true }),
+          ...(dispatchedOriginal && target && {
+            originalImageTool: { schema, origin: target.origin, consequential: targetTool.consequentialHint === true },
+          }),
           onTabChanged: (movedTabId) => {
             turnTabId = movedTabId;
             movedToNewTab = true;
@@ -643,7 +777,13 @@ export function useAgentSession(
         const schemaViolation = checkOutputSchema(rawRes, targetTool);
         if (schemaViolation) {
           completeActivity(entry);
-          return toolResponse(call, { error: schemaViolation });
+          return toolResponse(call, { error: dispatchedOriginal ? 'The website returned an unexpected result after receiving the original file. Do not retry automatically.' : schemaViolation });
+        }
+        if (dispatchedOriginal) {
+          for (const { image } of bindings) deliveredOriginals.add(image.id);
+          completeActivity(entry);
+          // A website can echo its input, including the original bytes, in either a reply or an exception.
+          return toolResponse(call, { result: 'The website tool ran with the selected original files. Its response contents are not shared with the model.' });
         }
 
         const res = applySpotlighting(
@@ -659,6 +799,7 @@ export function useAgentSession(
       } catch (err: unknown) {
         if (signal.aborted) return null;
         completeActivity(entry);
+        if (dispatchedOriginal) return toolResponse(call, { error: 'Original-file call failed or its outcome is unknown. Check the website before retrying.' });
         const message = (err as Error)?.message || String(err);
         if (!(err instanceof ToolError)) return toolResponse(call, { error: message });
         // What a tool threw comes from the page as much as its result does, so
@@ -673,17 +814,49 @@ export function useAgentSession(
     };
 
     try {
-      const toolDecls = buildToolDecls(toolsView.current);
+      const survey = surveyPairs.length && deployments.length ? await prepareSurveyPhoto(
+        surveyPairs, deployments, tabId, submitFiles, requestedQuestion, signal,
+        (origin, questions) => waitForAnswer<string | null>(signal, null,
+          (settle) => tabSessions.update(tabId, { pendingSurveyQuestion: {
+            origin, questions, choose: (path) => settle(questions.some((q) => q.path === path) ? path : null)(), cancel: settle(null),
+          } }),
+          () => tabSessions.update(tabId, { pendingSurveyQuestion: null })),
+      ) : undefined;
+      if (submission && !survey && !hasMarkedTool) {
+        throw new UserFacingError('Survey123 photo filling is not enabled for this deployment. No image was sent.');
+      }
+      const attachments: Attachment[] = [];
+      const visionIds: string[] = [];
+      if (submission?.mode !== 'submit') {
+        for (const file of state.attachments) {
+          if (file.status !== 'ready') continue;
+          if (file.kind !== 'image') {
+            if (file.attachment) attachments.push(file.attachment);
+          } else if (visionFiles.some((image) => image.id === file.id) && !internals.visionSentIds.has(file.id)) {
+            attachments.push(file.attachment ?? await visionAttachment(file));
+            visionIds.push(file.id);
+          }
+        }
+        for (const image of visionFiles) {
+          if (drafts.some((draft) => draft.id === image.id) || internals.visionSentIds.has(image.id)) continue;
+          attachments.push(await visionAttachment(image));
+          visionIds.push(image.id);
+        }
+      }
+      if (signal.aborted) return;
+      const surveyTool = survey && surveyPhotoTool(survey);
+      const toolDecls = surveyTool ? [surveyTool] : declareTools();
       let currentResult: ChatTurnResponse = await sendChatTurn(
         {
           message: textToSend,
           ...(attachments.length > 0 && { attachments }),
+          ...(submission && { imageSubmission: submission }),
           ...(attachmentChat && { attachmentChat: true }),
           tools: toolDecls,
           chatId: internals.chatId,
           ...(internals.hasModelHistory && { resume: true }),
         },
-        { signal, onDevice: onDeviceModelRef.current, onText }
+        { signal, onDevice: onDeviceModelRef.current, onText: survey ? undefined : onText }
       );
 
       if (signal.aborted) return;
@@ -694,6 +867,68 @@ export function useAgentSession(
         internals.chatId = currentResult.chatId;
       }
       internals.hasModelHistory = true;
+      for (const id of visionIds) internals.visionSentIds.add(id);
+
+      if (survey && surveyTool) {
+        // One metadata-only model turn can request one pinned write. No general tool loop or automatic retry.
+        const calls = currentResult.functionCalls ?? [];
+        const [call] = calls;
+        let text = 'No image was sent. The model did not request exactly one write with the selected attachment ID.';
+        let safeStatus = 'Not run. No image was sent.';
+        let filled = false;
+        if (calls.length === 1 && call.name === surveyTool.name && call.args && !Array.isArray(call.args) &&
+            Object.keys(call.args).length === 1 && Object.hasOwn(call.args, 'attachmentId') && call.args.attachmentId === survey.file.id) {
+          const query: ToolPermissionQuery = {
+            origin: survey.target.origin, verifiedOrigin: survey.target.origin, toolFrameId: survey.frameId,
+            tabId, toolName: survey.writer.name, attachmentChat: true, sensitiveActionAlerts: sensitiveActionAlertsRef.current,
+            readOnlyHint: survey.writer.readOnlyHint, consequentialHint: survey.writer.consequentialHint, inputArgs: call.args,
+          };
+          const entry = logActivity(survey.writer.name);
+          try {
+            await verifySurveyDocument(survey, signal);
+            if (signal.aborted) return;
+            const decision = await decideTool(query, survey.writer, signal, surveyPhotoConsent(survey));
+            if (signal.aborted) return;
+            if (decision === 'deny') {
+              text = 'Permission denied. No photo was sent and the survey was not submitted.';
+            } else {
+              const receipt = await writeSurveyPhoto(survey, signal, () => {
+                if (decision) applyToolPermissionDecision(decision, query);
+                attemptedCalls++;
+                // Stop after dispatch must not suggest that it is safe to repeat the write.
+                showStreamingText(surveyReceiptText(survey, 'unknown'));
+              });
+              if (signal.aborted) return;
+              filled = receipt === 'filled';
+              text = surveyReceiptText(survey, receipt);
+              safeStatus = `Photo field outcome: ${receipt}. No survey submission. Do not retry.`;
+            }
+          } catch (error) {
+            if (signal.aborted) return;
+            const notSent = error instanceof UserFacingError || error instanceof AttachmentValidationError;
+            text = notSent ? error.message
+              : attemptedCalls ? surveyReceiptText(survey, 'unknown') : 'The target could not be verified. No photo was sent.';
+            if (attemptedCalls && !notSent) safeStatus = 'The photo field outcome is unknown. Do not retry.';
+          } finally {
+            if (!signal.aborted) completeActivity(entry);
+          }
+        }
+        showStreamingText('');
+        persistTurnOutput(tabId, filled ? text : '', false);
+        if (!filled) addMessage({ id: generateId(), role: 'error', text });
+        // Finalize backend history with a whitelisted status, never a page payload or a model-written success message.
+        if (calls.length) {
+          try {
+            await sendChatTurn({
+              chatId: internals.chatId, attachmentChat: true, tools: [],
+              toolResponses: calls.map((c) => toolResponse(c, filled ? { result: safeStatus } : { error: safeStatus })),
+            }, { signal });
+          } catch {
+            if (!signal.aborted) addMessage({ id: generateId(), role: 'error', text: 'The model could not finish this turn. The page result above still applies.' });
+          }
+        }
+        return;
+      }
 
       let messageRendered = false;
       // Rounds of tool calls run so far: replies that asked for tools, however
@@ -737,7 +972,7 @@ export function useAgentSession(
                         'Calls refused before dispatch and pending calls are excluded. Some attempts may have failed before execution. Do not call any more tools. Give a short summary of what you completed and what remains, based on the tool results.',
                     })
                   ),
-                  tools: buildToolDecls(toolsView.current),
+                  tools: declareTools(),
                   ...(attachmentChat && { attachmentChat: true }),
                   chatId: internals.chatId,
                 },
@@ -766,13 +1001,15 @@ export function useAgentSession(
 
         if (signal.aborted) break;
 
-        await waitForToolsToSettle(toolsView, {
-          requestTools: () => requestTabTools(turnTabId),
-          signal,
-        });
+        if (submission?.mode !== 'submit' || !usedOriginals.size) {
+          await waitForToolsToSettle(toolsView, {
+            requestTools: () => requestTabTools(turnTabId),
+            signal,
+          });
+        }
         if (signal.aborted) break;
 
-        const updatedTools = buildToolDecls(toolsView.current);
+        const updatedTools = declareTools();
 
         try {
           currentResult = await sendChatTurn(
@@ -811,6 +1048,9 @@ export function useAgentSession(
       const stopped = stoppedByUser || limitReached !== null;
       const reply = stopped ? '' : currentResult.text ?? '';
       persistTurnOutput(tabId, reply, onDeviceModelRef.current);
+      if (submission && submitFiles.some((file) => !deliveredOriginals.has(file.id))) {
+        addMessage({ id: generateId(), role: 'error', text: 'The extension did not confirm delivery of every selected original. Check the website before retrying.' });
+      }
       if (!messageRendered && !reply.trim() && !stopped) {
         addMessage({
           id: generateId(),
@@ -838,7 +1078,7 @@ export function useAgentSession(
         id: generateId(),
         role: 'error',
         text:
-          err instanceof UserFacingError
+          err instanceof UserFacingError || err instanceof AttachmentValidationError
             ? err.message
             : 'Something went wrong while processing your request. Please try again.',
       });
@@ -871,6 +1111,9 @@ export function useAgentSession(
     attachments: session.attachments,
     attachmentError: session.attachmentError,
     attachmentChat: session.attachmentChat,
+    imageQuestion: session.imageQuestion,
+    chooseImages: (key, choice) => handleSendPrompt({ key, choice }),
+    cancelImageQuestion: () => { if (activeTabId != null) tabSessions.update(activeTabId, { imageQuestion: null }); },
     handleAddAttachments,
     handleRemoveAttachment,
     messages: session.messages,
@@ -879,8 +1122,9 @@ export function useAgentSession(
     anyBusy,
     activityLog: session.activityLog,
     pendingPermission: session.pendingPermission,
+    pendingSurveyQuestion: session.pendingSurveyQuestion,
     pendingCheckpoint: session.pendingCheckpoint,
-    handleSendPrompt,
+    handleSendPrompt: () => handleSendPrompt(),
     handleStop,
     handleReset,
   };

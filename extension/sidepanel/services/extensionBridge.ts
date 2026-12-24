@@ -5,6 +5,7 @@
 
 import { getAllFrameOrigins } from '../../frameOrigins.js';
 import { originOfUrl } from './toolPermissions.js';
+import { UserFacingError, type ToolDocumentGuard } from '../types/index.js';
 
 interface GlobalWindowWithChrome {
   chrome?: typeof chrome;
@@ -107,6 +108,7 @@ export class ToolError extends Error {
 
 export interface ToolExecutionTarget {
   origin: string;
+  pathname: string;
   documentId: string;
 }
 
@@ -121,7 +123,7 @@ export async function getToolExecutionTarget(tabId: number, frameId: number): Pr
   if (!frame || frame.errorOccurred || frame.documentLifecycle !== 'active' || !frame.documentId || !origin) {
     throw new Error('Cannot verify the target website for this tool. Refresh the page and try again. No parameters were sent.');
   }
-  return { origin, documentId: frame.documentId };
+  return { origin, pathname: new URL(frame.url).pathname, documentId: frame.documentId };
 }
 
 /**
@@ -147,6 +149,7 @@ export async function executeTabTool(
     /** Pins a confirmed call to the exact document the user approved, even if its frame navigates. */
     documentId?: string;
     privateContent?: boolean;
+    originalImageTool?: ToolDocumentGuard;
   } = {}
 ): Promise<unknown> {
   const chromeApi = getChrome();
@@ -184,7 +187,8 @@ export async function executeTabTool(
     try {
       reply = await chromeApi.tabs.sendMessage(
         targetTabId,
-        { action: 'EXECUTE_TOOL', name, inputArgs, ...(options.privateContent && { privateContent: true }) },
+        { action: 'EXECUTE_TOOL', name, inputArgs, ...(options.privateContent && { privateContent: true }),
+          ...(options.originalImageTool && { originalImageTool: options.originalImageTool }) },
         { frameId, ...(options.documentId && { documentId: options.documentId }) },
       );
     } catch (err: unknown) {
@@ -194,8 +198,12 @@ export async function executeTabTool(
     // The content script replies `{ toolError }` when the tool threw or could
     // not run (see content.ts), so it fails here rather than passing as a result.
     const toolError = (reply as { toolError?: unknown } | null | undefined)?.toolError;
+    if (options.originalImageTool?.pinnedPath !== undefined && typeof toolError === 'string' &&
+        reply && typeof reply === 'object' && 'code' in reply && reply.code === 'PINNED_TOOL_CHANGED') {
+      throw new UserFacingError('The target tool or document changed before execution. No image was sent.');
+    }
     if (typeof toolError === 'string') throw new ToolError(toolError);
-    if (reply !== null) return reply;
+    if (reply !== null || options.originalImageTool?.pinnedPath !== undefined) return reply;
 
     // A navigation was triggered. The result will be on the next document,
     // which may live in a new tab if the tool opened one.

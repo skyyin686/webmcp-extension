@@ -78,6 +78,9 @@ export function App() {
     attachments,
     attachmentError,
     attachmentChat,
+    imageQuestion,
+    chooseImages,
+    cancelImageQuestion,
     handleAddAttachments,
     handleRemoveAttachment,
     messages,
@@ -86,13 +89,14 @@ export function App() {
     anyBusy,
     activityLog,
     pendingPermission,
+    pendingSurveyQuestion,
     pendingCheckpoint,
     handleSendPrompt,
     handleStop,
     handleReset,
   } = useAgentSession(activeTabId, { sensitiveActionAlerts, onDeviceModel, origin });
   // The agent is waiting on the user: to allow a tool, or to keep using tools.
-  const waitingOnUser = Boolean(pendingPermission || pendingCheckpoint);
+  const waitingOnUser = Boolean(pendingPermission || pendingCheckpoint || pendingSurveyQuestion);
   const hasInput = Boolean(userPrompt.trim() || attachments.length > 0);
   const attachmentsReady = attachments.every((file) => file.status === 'ready');
 
@@ -321,13 +325,15 @@ export function App() {
               )}
 
               <ChatBubble
+                surveyQuestion={pendingSurveyQuestion}
+                imageChoice={imageQuestion ? { question: imageQuestion, onChoose: chooseImages, onCancel: cancelImageQuestion } : undefined}
                 attachments={attachments}
                 onRemoveAttachment={handleRemoveAttachment}
                 attachmentError={attachmentError}
                 attachmentNotice={attachmentChat || attachments.length > 0
                   ? `${onDeviceModel
                     ? 'Files are processed on this device.'
-                    : "On send, file contents go to the server's configured model."} Page tools may share file data. Calls need confirmation unless read-only with no parameters or explicitly allowed until this panel closes. Irreversible actions always ask.`
+                    : "Reading uses the server's configured model. File-only image submission gives the model names and IDs, not images."} Page tools may share file data. Calls need confirmation unless read-only with no parameters or explicitly allowed until this panel closes. Irreversible actions always ask.`
                   : undefined}
                 showTab={Boolean(domain && domain !== 'New Tab')}
                 tabProps={{

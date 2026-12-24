@@ -19,7 +19,7 @@ how WebMCP tools work on your site.
   - **On-device model**: runs in the browser through the [Prompt API](https://developer.mozilla.org/docs/Web/API/Prompt_API). No server and no API key, and page data stays on your device. It requires `chrome://flags/#prompt-api-tool-use` to be enabled.
 - **Streams replies** as they are written, on both backends.
 - **One conversation per tab.** Each tab has its own chat and permission prompts. Switching tabs switches chats, and closing a tab ends its chat.
-- **Attach files and images.** Choose text files or static PNG, JPEG and WebP images, or paste a screenshot. Images need a vision-capable server model. Files stay local until you send, and page tools follow the file-sharing permission rules below.
+- **Attach files and images.** Choose text files or static PNG, JPEG and WebP images, or paste a screenshot. Reading an image needs a vision model. Submitting the original needs a server model with tool support and a compatible website tool.
 - **Log dashboard** for looking at every request the server handles. See [Log dashboard](#log-dashboard).
 
 <table>
@@ -74,12 +74,12 @@ you may set:
 - In chats containing attachments, calls need confirmation even with sensitive
   action alerts off, except explicitly read-only calls with an empty argument
   object (`{}`), or tools you have allowed until the side panel closes.
-  The prompt shows the receiving website, tool name and complete JSON parameters.
+  The prompt shows the receiving website, tool name and parameters. For original images it shows the field, file name, preview and original size instead of printing the Base64.
   Existing chat-only grants do not bypass the additional file-sharing check.
 - **Allow and don't ask again until panel closes** remembers the verified target
   origin (scheme, host and port) and exact tool name, across tabs and new chats
   in that side panel. It also covers future parameter values, which may contain
-  file data. It does not grant another website or another tool. Closing the
+  original files and their location metadata. It does not grant another website or another tool. Closing the
   side panel clears it; nothing is saved to browser storage.
 - **Consequential tools always ask.** Neither empty parameters nor either kind
   of remembered permission can bypass confirmation for an irreversible action.
@@ -176,11 +176,13 @@ be mixed in one message, and a message may contain only an image.
 - **Images:** static `.png`, `.jpg`, `.jpeg` and `.webp`, up to **10 MiB** and
   **24 million pixels** per original. Animated PNG/WebP, GIF, SVG, HEIC, PDF and
   Word files are not supported. Renamed or damaged files are rejected.
-- Images are decoded locally, oriented correctly, resized to at most
-  **2048 pixels on their longest edge**, and re-encoded without EXIF/GPS metadata.
-  The thumbnail and expanded preview show the version sent to the model.
-  If that version exceeds **1 MiB**, crop or reduce the image; the extension
-  does not silently keep degrading its quality to make it fit.
+- The panel retains the original bytes in this tab's chat. It also prepares
+  a copy for reading: correctly oriented, at most **2048 pixels** on the
+  longest edge, and without EXIF/GPS metadata. If the copy exceeds **1 MiB**,
+  the original is still available for submission. Crop the image to read it.
+- Originals have a separate memory limit: **32 MiB per chat** and **64 MiB per
+  open side panel**. Reset the chat to release its originals. The panel does
+  not store originals on disk or send them to the companion server.
 - A request containing images may use up to **6 MiB of JSON**, including
   Base64 overhead. Requests without images keep the **1 MiB** limit.
   Image history is limited to **16 MiB per chat**. These are storage limits,
@@ -196,9 +198,9 @@ be mixed in one message, and a message may contain only an image.
   the input against remaining model context, reserving 256 tokens for a reply.
   If it will not fit, it asks for smaller files or a new chat instead of cutting
   the file or switching to the server. File chats are not automatically summarized.
-- **Server model:** file text and image contents go through the companion server
-  to its configured model provider. Images use native multimodal input, not
-  Base64 pasted into a text prompt or an OCR-only replacement.
+- **Server model:** reading sends the prepared image through the companion
+  server as native image input. For file-only submission, the model gets
+  selected names and IDs, not pixels. The tool runs in the browser.
   A local companion server does not necessarily mean a local model.
 - Files are part of the conversation history, so follow-up questions do not
   require selecting them again. Page tools are available. Unless a call is
@@ -208,8 +210,7 @@ be mixed in one message, and a message may contain only an image.
   this site's tool across tabs and chat resets, including later calls with new
   parameters. Irreversible actions still ask every time and never offer it.
   Without that choice, parameterized calls in batches and follow-up turns each
-  ask again. Only the displayed parameters
-  are passed to that tool; files are not automatically added to its arguments.
+  ask again. Only an explicitly selected original can fill a declared image field.
   For iframe tools, the target shown is the iframe's website, not its parent.
   If the receiving document changes while approval is pending, the old approval
   is rejected. If the target cannot be verified, the call is not executed.
@@ -223,6 +224,95 @@ be mixed in one message, and a message may contain only an image.
   conversation. Image chats are also released when the side panel closes.
   A server restart or chat eviction requires attaching files again; a new image
   cannot silently replace missing conversation history.
+
+#### Read an image or submit the original
+
+The panel routes common Chinese and English instructions locally before it sends a model request.
+
+| Your request | What the model gets | What the tool gets |
+|---|---|---|
+| “Read the receipt and fill in the amount.” | The prepared image | The amount, without a file |
+| “Submit receipt.jpg as evidence.” | The file name and attachment ID | The original file bytes |
+| “Read the receipt and attach the original.” | The prepared image and the file reference | The requested fields and the original |
+
+If the purpose or file selection is unclear, choose the purpose and images in the side panel.
+For example, “use this image” with two receipts does not cause an upload.
+You can choose different images for reading and submission. Selection order determines array order.
+Canceling the choice leaves the draft in place. Nothing leaves the panel at this step.
+
+Only images from the current chat are available. For an earlier image, give its name or select it in the panel.
+If only an old preview remains, attach the original again. The extension never substitutes a preview for the original.
+File-only turns omit earlier images from every model request, including tool continuations.
+This cannot recall images that a previous reading request already sent.
+
+Review the receiving origin, field, thumbnail and original byte count before granting a transfer.
+The original can contain location and other EXIF metadata. A previous panel grant for that origin and tool also covers original files.
+A consequential call still requires confirmation every time. The extension does not retry a denied or dispatched original in the same turn.
+After an original-file call the model receives a status, not the raw website response or error, which could echo the file.
+
+#### Declare an original image parameter in a page tool
+
+This extension recognizes the custom JSON Schema keyword `x-webmcp-attachment` with value `image`.
+Place it on a named object property that accepts an original image. Nested named properties are supported.
+For an ordered list, mark the object under `items` in an array property.
+An upload call must include all originals selected for that submission, at most three, without duplicates.
+Field names such as `image` or `data` alone grant no access to files.
+Do not hide the marker behind a `$ref` or a schema alternative.
+
+```js
+const originalImage = {
+  type: 'object',
+  'x-webmcp-attachment': 'image',
+  properties: {
+    name: { type: 'string' },
+    mediaType: { type: 'string' },
+    data: { type: 'string' },
+  },
+  required: ['name', 'mediaType', 'data'],
+  additionalProperties: false,
+};
+
+// Use this as the page tool's inputSchema.
+const inputSchema = {
+  type: 'object',
+  properties: {
+    amount: { type: 'number' },
+    evidence: originalImage,
+    // For a list instead: evidence: { type: 'array', items: originalImage, maxItems: 3 }
+  },
+  required: ['evidence'],
+};
+```
+
+The model supplies a selected ID for `evidence`. The extension validates the expanded arguments against the page schema before dispatch.
+The tool receives `{ name, mediaType, data }`. `data` is the original file encoded as Base64 without a `data:` prefix.
+A tool that needs a browser `File` can decode this value in its own implementation.
+Tools without this declaration can still receive extracted text. They cannot receive originals through this general protocol.
+
+#### Fill a Survey123 photo question
+
+Survey123 has a different file contract. The extension can fill one ordinary Image question with one original photo through `apply_answers`.
+This action does not submit the survey, add a repeat record, or request permission to overwrite an answer.
+
+To opt in a deployment, set `WEBMCP_SURVEY123_DEPLOYMENTS` in `.env`, run `npm run build`, and reload the extension.
+The list accepts multiple exact HTTPS origins, including their ports. A path restricts access to that path and its descendants.
+For example: `WEBMCP_SURVEY123_DEPLOYMENTS=https://survey.example.org/forms/a,https://another.example.org:8443`.
+The default list is empty. Do not list a shared origin if you cannot trust all applications in the selected path.
+Query strings, fragments and wildcards are not deployment boundaries. For embedded forms, both the top page and the tool frame must match the list.
+The list does not affect ordinary WebMCP tools or tools that explicitly declare `x-webmcp-attachment`.
+
+Select the photo in chat and ask, for example, `把这张图片填写到“路灯整体照片”这一题中`.
+The extension looks for `read_form` and the six-field image variant of `apply_answers` in the same document.
+It calls `read_form({})` without any file data. It matches the actual question label or path, not a guessed field name.
+If several labels match, choose the question by its path. You do not need to select the file again.
+The model gets only the attachment reference and a single tool declaration, not the form snapshot or photo bytes.
+
+Review the target site, question and local preview. The normal permission rules, including panel grants, still apply.
+The receiver accepts only static PNG, JPEG and WebP originals up to 1 MiB and 2048 pixels per edge.
+The extension never substitutes a smaller preview. It checks the current form session again before dispatch.
+The page decides at write time whether the field is still empty.
+An occupied or busy field is not overwritten. Only an explicit `completed`/`applied`/`valid` receipt for the target path confirms filling.
+If the outcome is unknown, inspect the field before retrying. No automatic retry or survey submission follows a photo write.
 
 #### Enable a vision-capable server model
 

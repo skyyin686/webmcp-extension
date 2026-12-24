@@ -8,7 +8,7 @@ import { getSpotlightFence, resetOnDeviceChat, sendOnDeviceChat } from './prompt
 import { type ChatTurnRequest, type ChatTurnResponse, UserFacingError } from '../types/index.js';
 import {
   AttachmentValidationError, isImageAttachment, MAX_CHAT_BODY_BYTES, MAX_IMAGE_CHAT_BODY_BYTES,
-  ON_DEVICE_IMAGE_NOTICE, validateAttachments,
+  ON_DEVICE_IMAGE_NOTICE, validateAttachments, validateImageSubmission,
 } from '../../../shared/attachments.ts';
 
 /**
@@ -31,9 +31,13 @@ export async function sendChatTurn(
   const { signal, onDevice = false, onText, stopOnToolCall } = options;
   try {
     const attachments = validateAttachments(request.attachments);
+    const submission = validateImageSubmission(request.imageSubmission);
     const hasImages = attachments.some(isImageAttachment);
-    if (hasImages && onDevice) throw new UserFacingError(ON_DEVICE_IMAGE_NOTICE);
-    if (attachments.length > 0 || request.attachmentChat) {
+    if ((hasImages || submission) && onDevice) throw new UserFacingError(ON_DEVICE_IMAGE_NOTICE);
+    if (submission && (request.toolResponses || (submission.mode === 'submit' && attachments.length))) {
+      throw new UserFacingError('The file-only request contained file data or tool results. No request was sent.');
+    }
+    if (attachments.length > 0 || request.attachmentChat || submission) {
       if (attachments.length > 0 && request.toolResponses) {
         throw new UserFacingError('Attach files to a user message, not to tool results.');
       }

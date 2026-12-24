@@ -52,7 +52,7 @@ export function Toolbar({
             type="button"
             className="toolbar__settings-btn"
             aria-label="Attach files"
-            title={`Up to ${MAX_ATTACHMENTS} files: UTF-8 text (${MAX_ATTACHMENT_BYTES / 1024} KiB each, ${MAX_TOTAL_ATTACHMENT_BYTES / 1024} KiB total), or static PNG, JPEG and WebP images (10 MiB originals). Images require a vision-capable server model.`}
+            title={`Up to ${MAX_ATTACHMENTS} files: UTF-8 text (${MAX_ATTACHMENT_BYTES / 1024} KiB each, ${MAX_TOTAL_ATTACHMENT_BYTES / 1024} KiB total), or static PNG, JPEG and WebP images (10 MiB originals). Reading images needs a vision model. Submitting originals needs a compatible page tool.`}
             disabled={attachmentsDisabled}
             onClick={() => fileInput.current?.click()}
           >

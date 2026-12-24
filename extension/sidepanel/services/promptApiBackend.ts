@@ -891,6 +891,7 @@ export async function sendOnDeviceChat(
   const { signal, onText, stopOnToolCall = false } = options;
   signal?.throwIfAborted();
   let attachments: TextAttachment[];
+  if (request.imageSubmission) throw new UserFacingError(ON_DEVICE_IMAGE_NOTICE);
   try {
     const validated = validateAttachments(request.attachments);
     if (validated.some(isImageAttachment)) throw new UserFacingError(ON_DEVICE_IMAGE_NOTICE);

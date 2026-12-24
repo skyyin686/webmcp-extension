@@ -17,7 +17,9 @@ export const MAX_IMAGE_PIXELS = 24_000_000;
 export const MAX_IMAGE_DIMENSION = 2048;
 export const MAX_IMAGE_CHAT_BODY_BYTES = 6 * 1024 * 1024;
 export const MAX_CHAT_IMAGE_BYTES = 16 * 1024 * 1024;
-export const ON_DEVICE_IMAGE_NOTICE = 'Image attachments are not supported by the on-device backend yet. Select a vision-capable server model to use images. Nothing was sent to a server.';
+export const MAX_CHAT_ORIGINAL_BYTES = 32 * 1024 * 1024;
+export const MAX_PANEL_ORIGINAL_BYTES = 64 * 1024 * 1024;
+export const ON_DEVICE_IMAGE_NOTICE = 'Image attachments are not supported by the on-device backend yet. Use a server model with tools to submit originals, or a vision-capable server model to read images. Nothing was sent to a server.';
 
 const MEDIA_TYPES: Record<string, string> = {
   txt: 'text/plain',
@@ -47,6 +49,39 @@ export interface ImageAttachment {
 }
 
 export type Attachment = TextAttachment | ImageAttachment;
+
+export type ImagePurpose = 'read' | 'submit' | 'both';
+export interface ImageReference {
+  id: string;
+  name: string;
+}
+/** Only this metadata crosses the model boundary for a file-only submission. */
+export interface ImageSubmission {
+  mode: 'submit' | 'both';
+  files: ImageReference[];
+}
+
+export function validateImageSubmission(value: unknown): ImageSubmission | undefined {
+  if (value === undefined) return undefined;
+  if (!value || typeof value !== 'object' || !('mode' in value) ||
+      (value.mode !== 'submit' && value.mode !== 'both') || !('files' in value) ||
+      !Array.isArray(value.files) || value.files.length < 1 || value.files.length > MAX_ATTACHMENTS ||
+      Object.keys(value).length !== 2) {
+    throw new AttachmentValidationError('Select one to three images to submit.');
+  }
+  const ids = new Set<string>();
+  const files = value.files.map((file: unknown) => {
+    if (!file || typeof file !== 'object' || !('id' in file) || typeof file.id !== 'string' ||
+        !/^att_[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(file.id) || ids.has(file.id) || !('name' in file) ||
+        typeof file.name !== 'string' || Object.keys(file).length !== 2 ||
+        !validateAttachmentFile(file.name, 1).startsWith('image/')) {
+      throw new AttachmentValidationError('Each image reference must have a unique attachment ID and an image file name.');
+    }
+    ids.add(file.id);
+    return { id: file.id, name: file.name };
+  });
+  return { mode: value.mode, files };
+}
 
 export function isImageAttachment(attachment: Attachment): attachment is ImageAttachment {
   return attachment.kind === 'image';

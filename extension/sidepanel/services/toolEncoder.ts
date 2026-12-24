@@ -4,6 +4,8 @@
  */
 
 import { type WebMCPTool, type ToolDeclaration } from '../types/index.js';
+import type { ImageReference } from '../../../shared/attachments.ts';
+import { imageToolContract } from './imageToolArguments.js';
 
 /**
  * Builds function declarations for LLM API schemas from WebMCP tool objects.
@@ -13,14 +15,16 @@ import { type WebMCPTool, type ToolDeclaration } from '../types/index.js';
  * This is where you might utilize a prompt injection classifier to detect any prompt
  * injection in the tool descriptions or manifests before the model reads them.
  */
-export function buildToolDecls(toolsList: WebMCPTool[] = []): ToolDeclaration[] {
-  return toolsList.map((tool) => {
+export function buildToolDecls(toolsList: WebMCPTool[] = [], images: readonly ImageReference[] = [], originalsOnly = false): ToolDeclaration[] {
+  return toolsList.flatMap((tool) => {
     const frameId = tool.frameId ?? 0;
-    return {
+    const { parameters, fields } = imageToolContract(tool.inputSchema || { type: 'object', properties: {} }, images);
+    if (!parameters || (originalsOnly && !fields.length)) return [];
+    return [{
       name: `_${frameId}_${tool.name}`,
       description: tool.description || '',
-      parameters: tool.inputSchema || { type: 'object', properties: {} },
-    };
+      parameters,
+    }];
   });
 }
 

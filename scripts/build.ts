@@ -44,6 +44,7 @@ const buildOptions = createBuildOptions({
   outDir: distDir,
   authToken,
   serverUrl,
+  survey123Deployments: getEnv(env, 'WEBMCP_SURVEY123_DEPLOYMENTS') ?? undefined,
   reloadUrl: reloadServer?.url,
 });
 

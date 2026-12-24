@@ -5,16 +5,19 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
 import sharp from 'sharp';
 import type { Page } from 'puppeteer-core';
 import { createSmokeSession, smokeSkipReason } from './chromeHarness.js';
 import {
-  clickOrThrow, closeSidePanelForTest, frame0ToolName, readPermissionCard, SELECTORS,
+  addImage, clickOrThrow, closeSidePanelForTest, frame0ToolName, readPermissionCard, SELECTORS,
   SIDEBAR_POLLING, submitPromptInSidebar,
 } from './sidePanelHelpers.js';
 import { NAMED_TOOLS } from './smokeServer.js';
 import { makeImage, withPngChunk } from '../imageFixtures.js';
 import { isImageAttachment, validateAttachments } from '../../shared/attachments.ts';
+import { TEST_PAGE_TOOL_COUNT } from './smokeServer.js';
+import { waitForAttachedTabTools } from './sidePanelHelpers.js';
 
 declare global {
   interface Window {
@@ -40,28 +43,6 @@ async function trackPreviews(sidebar: Page): Promise<void> {
       revoke(url);
     };
   });
-}
-
-async function addImage(
-  sidebar: Page,
-  file: { name: string; mediaType: string; data: string },
-  paste = false
-): Promise<void> {
-  await sidebar.evaluate((file, paste) => {
-    const bytes = Uint8Array.from(atob(file.data), (character) => character.charCodeAt(0));
-    const transfer = new DataTransfer();
-    transfer.items.add(new File([bytes], file.name, { type: file.mediaType }));
-    if (paste) {
-      const composer = document.querySelector<HTMLInputElement>('input.text-input__field');
-      if (!composer) throw new Error('Missing composer.');
-      composer.dispatchEvent(new ClipboardEvent('paste', { clipboardData: transfer, bubbles: true, cancelable: true }));
-    } else {
-      const input = document.querySelector<HTMLInputElement>('input[type="file"]');
-      if (!input) throw new Error('Missing file picker.');
-      input.files = transfer.files;
-      input.dispatchEvent(new Event('change', { bubbles: true }));
-    }
-  }, file, paste);
 }
 
 test('Smoke - image selection, paste, previews, mixed messages, tools and image-only follow-ups', { skip: smokeSkipReason(), timeout: 60_000 }, async () => {
@@ -109,7 +90,7 @@ test('Smoke - image selection, paste, previews, mixed messages, tools and image-
       { text: 'Image task complete.' },
       { text: 'The image is still part of the chat.' },
     );
-    await submitPromptInSidebar(sidebar, 'Use the images and notes');
+    await submitPromptInSidebar(sidebar, 'Read the images and notes');
     await readPermissionCard(sidebar);
     assert.equal(await sidebar.$eval('.tool-permission-card__parameters', (el) => el.textContent), '{\n  "flightCode": "WM101"\n}');
     const sent = validateAttachments(server.chatRequests[0].attachments);
@@ -125,7 +106,7 @@ test('Smoke - image selection, paste, previews, mixed messages, tools and image-
     await sidebar.waitForFunction(() => document.body.textContent?.includes('Image task complete.'), SIDEBAR_POLLING);
     assert.equal(server.chatRequests[1].attachments, undefined, 'tool results do not retransmit image attachments');
     assert.equal(server.chatRequests[1].attachmentChat, true);
-    await submitPromptInSidebar(sidebar, 'What about the second image?');
+    await submitPromptInSidebar(sidebar, 'Read the second image.');
     await sidebar.waitForFunction(() => document.body.textContent?.includes('The image is still part of the chat.'), SIDEBAR_POLLING);
     assert.equal(server.chatRequests[2].attachments, undefined);
     assert.equal(server.chatRequests[2].resume, true);
@@ -139,6 +120,10 @@ test('Smoke - image selection, paste, previews, mixed messages, tools and image-
     await sidebar.waitForSelector('.attachment[data-status="ready"] img');
     server.enqueueReplies({ text: 'WebP image received.' });
     await clickOrThrow(sidebar, SELECTORS.sendButton);
+    await sidebar.waitForSelector('.image-choice');
+    assert.equal(server.chatRequests.length, 3, 'image-only drafts need a purpose before sending pixels');
+    await clickOrThrow(sidebar, '.image-choice input[value="read"]');
+    await clickOrThrow(sidebar, '.image-choice button', 'Continue');
     await sidebar.waitForFunction(() => document.body.textContent?.includes('WebP image received.'), SIDEBAR_POLLING);
     assert.equal(server.chatRequests[3].message, '');
     assert.equal(validateAttachments(server.chatRequests[3].attachments)[0].kind, 'image');
@@ -154,6 +139,144 @@ test('Smoke - image selection, paste, previews, mixed messages, tools and image-
     await sidebar.waitForFunction(() => window.__imagePreviews?.revoked.length === 4, SIDEBAR_POLLING);
     assert.equal(await sidebar.$('.attachment'), null);
     assert.equal(server.chatRequests.length, 4);
+  } finally {
+    await session.close();
+  }
+});
+
+test('Smoke - read fields, submit retained original bytes by ID, or explicitly do both', { skip: smokeSkipReason(), timeout: 60_000 }, async () => {
+  const session = await createSmokeSession({ dismissConsent: true });
+  const { sidebar, server, page } = session;
+  try {
+    await page.evaluate(async () => {
+      if (!document.modelContext) throw new Error('WebMCP is not available.');
+      await document.modelContext.registerTool({
+        name: 'submit_evidence', description: 'Submit an original receipt and optional amount.',
+        inputSchema: { type: 'object', required: ['evidence'], properties: {
+          amount: { type: 'number' },
+          evidence: { type: 'object', 'x-webmcp-attachment': 'image', required: ['name', 'mediaType', 'data'],
+            properties: { name: { type: 'string' }, mediaType: { type: 'string' }, data: { type: 'string' } } },
+        } },
+        execute: (args) => {
+          window.__executedTools?.push({ name: 'submit_evidence', args });
+          return { received: args.evidence };
+        },
+      });
+    });
+    await waitForAttachedTabTools(sidebar, TEST_PAGE_TOOL_COUNT + 1);
+    const original = await sharp({ create: { width: 100, height: 60, channels: 3, background: 'red' } })
+      .jpeg().withMetadata({ exif: { IFD0: { Copyright: 'original-private-marker' } } }).toBuffer();
+    const file = { name: 'receipt.jpg', mediaType: 'image/jpeg', data: original.toString('base64') };
+    await addImage(sidebar, file);
+    await sidebar.waitForSelector('.attachment[data-status="ready"]');
+    server.enqueueReplies(
+      { functionCalls: [{ name: frame0ToolName(NAMED_TOOLS.bookFlight.name), args: { flightCode: '120' } }] },
+      { text: 'Read and filled.' },
+    );
+    await submitPromptInSidebar(sidebar, '根据这张凭证填写金额');
+    await readPermissionCard(sidebar);
+    assert.equal(await sidebar.$('.original-image-consent'), null);
+    const [normalized] = validateAttachments(server.chatRequests[0].attachments);
+    assert.ok(isImageAttachment(normalized) && normalized.data !== file.data);
+    assert.equal(server.chatRequests[0].imageSubmission, undefined);
+    assert.ok(!server.chatRequests[0].tools?.some((tool) => tool.name.endsWith('submit_evidence')));
+    await clickOrThrow(sidebar, SELECTORS.permissionAllow);
+    await sidebar.waitForFunction(() => document.body.textContent?.includes('Read and filled.'), SIDEBAR_POLLING);
+    assert.deepEqual(await page.evaluate(() => window.__executedTools?.map((call) => call.args)), [{ flightCode: '120' }]);
+
+    const enqueueUpload = (reply: string) => server.enqueueReplies((body) => ({
+      functionCalls: [{ name: '_0_submit_evidence', args: { amount: 120, evidence: body.imageSubmission?.files[0].id } }],
+    }), { text: reply });
+    enqueueUpload('First submission denied.');
+    await submitPromptInSidebar(sidebar, '把之前的凭证作为附件提交');
+    const card = await readPermissionCard(sidebar);
+    assert.equal(card.toolName, 'submit_evidence');
+    assert.equal(server.chatRequests[2].attachments, undefined);
+    assert.equal(server.chatRequests[2].imageSubmission?.mode, 'submit');
+    assert.equal(server.chatRequests[2].imageSubmission?.files[0].name, file.name);
+    assert.deepEqual(Object.keys(server.chatRequests[2].imageSubmission!.files[0]).sort(), ['id', 'name']);
+    const details = await sidebar.$eval('.original-image-consent', (el) => el.textContent ?? '');
+    assert.ok(details.includes('/evidence') && details.includes(file.name) && details.includes('GPS'));
+    assert.equal(await sidebar.$eval('.tool-permission-card__target span', (el) => el.textContent), server.baseUrl);
+    assert.ok(await sidebar.$('.original-image-consent img[src^="blob:"]'));
+    await clickOrThrow(sidebar, SELECTORS.permissionDeny);
+    await sidebar.waitForFunction(() => document.body.textContent?.includes('First submission denied.'), SIDEBAR_POLLING);
+    assert.equal(await page.evaluate(() => window.__executedTools?.length), 1);
+
+    enqueueUpload('Original submitted.');
+    await submitPromptInSidebar(sidebar, 'Upload receipt.jpg');
+    await readPermissionCard(sidebar);
+    await clickOrThrow(sidebar, SELECTORS.permissionUntilClose);
+    await sidebar.waitForFunction(() => document.body.textContent?.includes('Original submitted.'), SIDEBAR_POLLING);
+    const args = await page.evaluate(() => window.__executedTools?.at(-1)?.args);
+    assert.deepEqual(args, { evidence: file, amount: 120 }, 'the real tool must receive exactly the original file, including its metadata');
+    assert.ok(!JSON.stringify(server.chatRequests).includes(file.data), 'even a tool echo must never put original bytes in the model conversation');
+
+    await addImage(sidebar, { ...file, name: 'another.jpg' });
+    await sidebar.waitForSelector('.chat-bubble .attachment[data-status="ready"]');
+    enqueueUpload('Both paths complete.');
+    await submitPromptInSidebar(sidebar, '根据凭证填写金额，并把凭证附上');
+    await sidebar.waitForFunction(() => document.body.textContent?.includes('Both paths complete.'), SIDEBAR_POLLING);
+    const both = server.chatRequests.at(-2)!;
+    assert.equal(both.imageSubmission?.mode, 'both');
+    assert.equal(both.imageSubmission?.files[0].name, 'another.jpg');
+    const [visionCopy] = validateAttachments(both.attachments);
+    assert.ok(isImageAttachment(visionCopy) && visionCopy.data !== file.data);
+    assert.deepEqual(await page.evaluate(() => window.__executedTools?.at(-1)?.args.evidence), { ...file, name: 'another.jpg' });
+    assert.equal(await page.evaluate(() => window.__executedTools?.length), 3, 'the existing site/tool grant covers the new upload');
+    assert.ok(!JSON.stringify(server.chatRequests).includes(file.data));
+  } finally {
+    await session.close();
+  }
+});
+
+test('Smoke - ambiguous same-name images wait locally and submit an ordered array of originals', { skip: smokeSkipReason(), timeout: 60_000 }, async () => {
+  const session = await createSmokeSession({ dismissConsent: true });
+  const { sidebar, server, page } = session;
+  try {
+    await page.evaluate(async () => {
+      if (!document.modelContext) throw new Error('WebMCP is not available.');
+      await document.modelContext.registerTool({
+        name: 'upload_gallery', description: 'Upload the selected original files.',
+        inputSchema: { type: 'object', required: ['photos'], properties: { photos: { type: 'array', items: {
+          type: 'object', 'x-webmcp-attachment': 'image', properties: {
+            name: { type: 'string' }, mediaType: { type: 'string' }, data: { type: 'string' },
+          },
+        } } } },
+        execute: (args) => {
+          window.__executedTools?.push({ name: 'upload_gallery', args });
+          return 'ok';
+        },
+      });
+    });
+    await waitForAttachedTabTools(sidebar, TEST_PAGE_TOOL_COUNT + 1);
+    const small = await makeImage();
+    const noisy = await sharp(randomBytes(768 * 768 * 3), { raw: { width: 768, height: 768, channels: 3 } }).png().toBuffer();
+    assert.ok(noisy.byteLength > 1024 * 1024);
+    const large = { ...small, data: noisy.toString('base64') };
+    await addImage(sidebar, small);
+    await addImage(sidebar, large);
+    await sidebar.waitForFunction(() => document.querySelectorAll('.attachment[data-status="ready"]').length === 2, SIDEBAR_POLLING);
+    assert.match(await sidebar.$eval('.attachment-list', (list) => list.textContent ?? ''), /original submission only/);
+    await submitPromptInSidebar(sidebar, '处理一下这张图');
+    await sidebar.waitForSelector('.image-choice');
+    assert.equal(server.chatRequests.length, 0);
+    await clickOrThrow(sidebar, '.image-choice input[value="submit"]');
+    await sidebar.$$eval('.image-choice input[type="checkbox"]', (inputs) => (inputs[1] as HTMLInputElement).click());
+    await sidebar.$$eval('.image-choice input[type="checkbox"]', (inputs) => (inputs[0] as HTMLInputElement).click());
+    server.enqueueReplies((body) => ({ functionCalls: [{
+      name: '_0_upload_gallery', args: { photos: body.imageSubmission?.files.map((file) => file.id) },
+    }] }), { text: 'Gallery complete.' });
+    await clickOrThrow(sidebar, '.image-choice button', 'Continue');
+    await readPermissionCard(sidebar);
+    assert.equal(server.chatRequests[0].attachments, undefined);
+    assert.equal(await sidebar.$$eval('.original-image-consent img', (images) => images.length), 2);
+    await clickOrThrow(sidebar, SELECTORS.permissionAllow);
+    await sidebar.waitForFunction(() => document.body.textContent?.includes('Gallery complete.'), SIDEBAR_POLLING);
+    const received = await page.evaluate(() => window.__executedTools?.at(-1)?.args.photos);
+    assert.ok(Array.isArray(received) && received.length === 2);
+    assert.ok(received[0].data === large.data && received[1].data === small.data, 'bytes and user-selected order must match');
+    assert.ok(server.chatRequests.every((request) => !JSON.stringify(request).includes(small.data) && !JSON.stringify(request).includes(large.data)));
   } finally {
     await session.close();
   }

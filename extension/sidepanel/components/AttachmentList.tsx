@@ -42,8 +42,13 @@ export function AttachmentList({
               {'status' in file && file.status === 'reading'
                 ? 'Reading...'
                 : `${Math.max(1, Math.ceil(file.size / 1024))} KiB`}
-              {file.preview && ` - ${file.preview.width} x ${file.preview.height} (prepared image)`}
+              {file.preview && ` - ${file.preview.width} x ${file.preview.height}`}
+              {file.localImage && !file.localImage.vision && ' (original submission only)'}
             </span>
+            {file.use && <span className="attachment__status">{{
+              read: 'For model reading only', submit: 'Original requested for website only',
+              both: 'For model reading and original submission', 'not-sent': 'Not sent in this request',
+            }[file.use]}</span>}
             {'status' in file && file.status === 'error' && (
               <span className="attachment__error" role="alert">{file.error}</span>
             )}
@@ -63,7 +68,7 @@ export function AttachmentList({
             <CloseIcon />
           </button>
           <p>{selected.name}</p>
-          <p className="attachment-notice">This is the processed image that will be sent to the model.</p>
+          <p className="attachment-notice">Local preview. Reading sends a model-sized copy. File submission sends the original to the website.</p>
           <img src={selected.preview.url} alt={`Preview of ${selected.name}`} />
         </>
       )}

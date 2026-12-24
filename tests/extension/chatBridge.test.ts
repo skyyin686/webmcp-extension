@@ -129,6 +129,10 @@ test('images use the larger bounded request budget, and on-device never falls ba
     await assert.rejects(sendChatTurn({ ...emptyBody, message: message + 'a' }), /6 MiB request limit/);
     await assert.rejects(sendChatTurn({ attachments: [image] }, { onDevice: true }), /not supported by the on-device backend/);
     await assert.rejects(sendOnDeviceChat({ attachments: [image] }), /Nothing was sent to a server/);
+    const imageSubmission = { mode: 'submit' as const, files: [{ name: image.name, id: `att_${crypto.randomUUID()}` }] };
+    await assert.rejects(sendChatTurn({ message: 'Submit it', imageSubmission }, { onDevice: true }), /not supported by the on-device backend/);
+    await assert.rejects(sendOnDeviceChat({ message: 'Submit it', imageSubmission }), /Nothing was sent to a server/);
+    await assert.rejects(sendChatTurn({ message: 'Submit it', imageSubmission, attachments: [image] }), /No request was sent/);
     assert.equal(server.sent.length, 1);
   } finally {
     server.restore();

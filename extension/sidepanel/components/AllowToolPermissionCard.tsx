@@ -135,6 +135,18 @@ export function AllowToolPermissionCard({
             <pre className="tool-permission-card__parameters" tabIndex={0} dir="ltr" aria-labelledby="permission-parameters-label">
               {attachmentConsent.argumentsJson}
             </pre>
+            {attachmentConsent.originals && (
+              <div className="original-image-consent">
+                <strong>Original files to send</strong>
+                <p>These fields receive the original bytes, not the preview. Original files can contain GPS location and other metadata.</p>
+                {attachmentConsent.originals.map((file) => (
+                  <div key={file.field}>
+                    {file.previewUrl?.startsWith('blob:') && <img src={file.previewUrl} alt={`Preview of ${file.name}`} width={48} height={48} />}
+                    <span>{file.field}: {file.name} ({file.size.toLocaleString()} bytes)</span>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         </>
       )}
@@ -187,7 +199,7 @@ export function AllowToolPermissionCard({
           </button>
           <p id="permission-panel-grant-note" className="tool-permission-card__grant-note">
             Only {toolName} on {origin}. Applies across tabs and new chats, including future
-            parameters that may contain file data. Closing this side panel clears this choice.
+            parameters that may contain entire original files and their location metadata. Closing this side panel clears this choice.
             Irreversible actions still need confirmation.
           </p>
         </>

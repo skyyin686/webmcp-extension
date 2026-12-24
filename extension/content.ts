@@ -4,9 +4,8 @@
  */
 
 // Content scripts cannot be ES modules, so the build bundles this file as a
-// classic script (IIFE). The export only makes TypeScript treat it as a module,
-// which keeps its top-level names out of the global scope.
-export {};
+// classic script (IIFE). The type-only import shares the guard without a runtime dependency.
+import type { ToolDocumentGuard } from './sidepanel/types/index.js';
 
 console.debug(`[WebMCP] Content script injected in ${window.location.href}`);
 
@@ -19,6 +18,7 @@ interface ContentMessage {
   inputArgs?: Record<string, unknown>;
   fromOrigins?: string[];
   privateContent?: boolean;
+  originalImageTool?: ToolDocumentGuard;
 }
 
 /**
@@ -28,7 +28,10 @@ interface ContentMessage {
  */
 interface ToolErrorReply {
   toolError: string;
+  code?: 'PINNED_TOOL_CHANGED';
 }
+
+class PinnedToolChanged extends Error {}
 
 chrome.runtime.onMessage.addListener((message: ContentMessage, _sender, reply) => {
   const { action, name, inputArgs, fromOrigins = [], privateContent = false } = message;
@@ -51,11 +54,12 @@ chrome.runtime.onMessage.addListener((message: ContentMessage, _sender, reply) =
         : `[WebMCP] Execute tool "${name}" with ${JSON.stringify(inputArgs)} in ${window.location.href}`);
       void (async () => {
         try {
-          reply(await executeTool(modelContext, name, inputArgs));
+          reply(await executeTool(modelContext, name, inputArgs, message.originalImageTool));
         } catch (error) {
           // Sent as an object, which a result never is, so the side panel can
           // tell a tool that failed from one that returned a message.
-          reply({ toolError: toMessage(error) } satisfies ToolErrorReply);
+          reply({ toolError: toMessage(error),
+            ...(error instanceof PinnedToolChanged && { code: 'PINNED_TOOL_CHANGED' as const }) } satisfies ToolErrorReply);
         }
       })();
       // Keeps the message channel open until `reply` is called.
@@ -82,14 +86,15 @@ chrome.runtime.onMessage.addListener((message: ContentMessage, _sender, reply) =
 async function executeTool(
   modelContext: WebMCP.ModelContext,
   name: string,
-  inputArgs: Record<string, unknown> | undefined
+  inputArgs: Record<string, unknown> | undefined,
+  originalImageTool?: ContentMessage['originalImageTool']
 ): Promise<unknown> {
   // The tool name comes from the page, so it is compared as a value rather
   // than interpolated into a selector; there is then nothing to escape.
   const formTarget = [...document.forms].find((form) => form.getAttribute('toolname') === name)?.target;
   // May be missing, e.g. for target="_blank"; the result then lives in a new
   // tab and the side panel retrieves it from there.
-  const targetFrame = formTarget
+  const targetFrame = formTarget && originalImageTool?.pinnedPath === undefined
     ? (document.getElementsByName(formTarget)[0] as HTMLIFrameElement | undefined)
     : undefined;
   // Listen before running the tool, so a fast load is not missed.
@@ -98,7 +103,19 @@ async function executeTool(
 
   const tools = await modelContext.getTools();
   const tool = tools.find((t) => t.name === name && t.window === window);
-  if (!tool) throw new Error(`Tool "${name}" is not available on this page.`);
+  if (!tool) {
+    if (originalImageTool?.pinnedPath !== undefined) throw new PinnedToolChanged('The pinned tool is no longer available.');
+    throw new Error(`Tool "${name}" is not available on this page.`);
+  }
+  if (originalImageTool && (window.origin !== originalImageTool.origin ||
+      (originalImageTool.pinnedPath !== undefined && window.location.pathname !== originalImageTool.pinnedPath) ||
+      (originalImageTool.requireReadOnly && tool.annotations?.readOnlyHint !== true) ||
+      JSON.stringify(tool.inputSchema ?? {}) !== JSON.stringify(originalImageTool.schema) ||
+      (tool.annotations?.consequentialHint === true && !originalImageTool.consequential))) {
+    const detail = 'The image tool changed. Request it again before sending the original.';
+    if (originalImageTool.pinnedPath !== undefined) throw new PinnedToolChanged(detail);
+    throw new Error(detail);
+  }
 
   let result: unknown = await modelContext.executeTool(tool, inputArgs);
 

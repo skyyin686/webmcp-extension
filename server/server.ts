@@ -15,7 +15,7 @@ import type { ModelMessage } from 'ai';
 import { buildSystemInstruction } from '../shared/systemPrompt.ts';
 import {
   AttachmentValidationError, attachmentImageBytes, MAX_CHAT_BODY_BYTES, MAX_CHAT_IMAGE_BYTES,
-  MAX_IMAGE_CHAT_BODY_BYTES, validateAttachments,
+  MAX_IMAGE_CHAT_BODY_BYTES, validateAttachments, validateImageSubmission,
 } from '../shared/attachments.ts';
 import { validateImageAttachments } from './attachments.ts';
 import { describeModel, loadProviders } from './providers.ts';
@@ -65,6 +65,8 @@ interface ChatSession {
   history: ModelMessage[];
   attachmentChat: boolean;
   imageBytes: number;
+  /** During a metadata-only turn even tool continuations must not replay earlier vision inputs. */
+  metadataStart?: number;
 }
 const chatSessions = new Map<string, ChatSession>();
 const logs: Array<Record<string, unknown>> = [];
@@ -159,6 +161,7 @@ interface ChatRequestBody {
   chatId?: string;
   message?: unknown;
   attachments?: unknown;
+  imageSubmission?: unknown;
   attachmentChat?: boolean;
   resume?: boolean;
   toolResponses?: ToolResponse[];
@@ -393,12 +396,17 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (url.pathname === '/api/chat' && req.method === 'POST') {
-      const { message, attachments: rawAttachments, attachmentChat, resume, toolResponses, tools, chatId } = await parseJsonBody(req, MAX_IMAGE_CHAT_BODY_BYTES);
+      const { message, attachments: rawAttachments, imageSubmission: rawSubmission, attachmentChat, resume, toolResponses, tools, chatId } = await parseJsonBody(req, MAX_IMAGE_CHAT_BODY_BYTES);
       const currentChatId = chatId || randomUUID();
       const baseSession = chatSessions.get(currentChatId);
       const includesAttachments = rawAttachments !== undefined && (!Array.isArray(rawAttachments) || rawAttachments.length > 0);
-      privateChat = baseSession?.attachmentChat === true || attachmentChat === true || includesAttachments;
+      privateChat = baseSession?.attachmentChat === true || attachmentChat === true || includesAttachments || rawSubmission !== undefined;
+      const imageSubmission = validateImageSubmission(rawSubmission);
       const attachments = validateAttachments(rawAttachments);
+      if (imageSubmission && (toolResponses !== undefined || typeof message !== 'string' ||
+          (imageSubmission.mode === 'submit' && attachments.length))) {
+        throw httpError(400, 'A file-only submission needs a user message and file references, not file contents or tool results.');
+      }
       if (resume !== undefined && typeof resume !== 'boolean') throw httpError(400, 'resume must be a boolean.');
       if (resume && !baseSession) throw httpError(409, 'This chat is no longer on the server. Start a new chat and attach the files again.');
       if (attachmentChat !== undefined && typeof attachmentChat !== 'boolean') {
@@ -410,14 +418,17 @@ const server = http.createServer(async (req, res) => {
       if (attachments.length > 0 && Array.isArray(toolResponses) && toolResponses.length > 0) {
         throw httpError(400, 'Attach files to a user message, not to tool results.');
       }
-      if (privateChat && !baseSession && attachments.length === 0) {
+      if (privateChat && !baseSession && attachments.length === 0 && !imageSubmission) {
         throw httpError(409, 'This attachment chat is no longer on the server. Start a new chat and attach the files again.');
       }
       const imageBytes = (baseSession?.imageBytes ?? 0) + attachmentImageBytes(attachments);
       if (imageBytes > MAX_CHAT_IMAGE_BYTES) {
         throw httpError(413, 'Images in one chat must total 16 MiB or less. Start a new chat to attach more images.');
       }
-      if (imageBytes > 0 && !providerConfig.imageInput) {
+      const metadataOnly = imageSubmission?.mode === 'submit' ||
+        (toolResponses !== undefined && baseSession?.metadataStart !== undefined);
+      const usesVision = !metadataOnly && imageBytes > 0;
+      if (usesVision && !providerConfig.imageInput) {
         throw httpError(400, providerConfig.imageInputProblem || 'Image input is not enabled for this model.');
       }
       await validateImageAttachments(attachments);
@@ -483,8 +494,11 @@ const server = http.createServer(async (req, res) => {
       }
       baseHistory ??= [];
 
-      const nextHistory = appendTurnMessages(baseHistory, { message, attachments, toolResponses });
-      const nextSession = { history: nextHistory, attachmentChat: privateChat, imageBytes };
+      const nextHistory = appendTurnMessages(baseHistory, { message, attachments, imageSubmission, toolResponses });
+      const metadataStart = metadataOnly
+        ? imageSubmission ? nextHistory.length - 1 : baseSession?.metadataStart
+        : undefined;
+      const nextSession = { history: nextHistory, attachmentChat: privateChat, imageBytes, metadataStart };
       chatSessions.delete(currentChatId);
       chatSessions.set(currentChatId, nextSession);
 
@@ -511,7 +525,7 @@ const server = http.createServer(async (req, res) => {
         const result = streamText({
           model: languageModel,
           system: buildSystemInstruction(SPOTLIGHTING),
-          messages: nextHistory,
+          messages: metadataStart === undefined ? nextHistory : nextHistory.slice(metadataStart),
           tools: buildTools(tools),
           ...(privateChat && {
             // The SDK otherwise logs the raw provider error, which can include the entire request.
@@ -576,14 +590,13 @@ const server = http.createServer(async (req, res) => {
           const partial = fullText.trim();
           if (clientGone.signal.aborted && partial) {
             chatSessions.set(currentChatId, {
+              ...nextSession,
               history: [...nextHistory, { role: 'assistant', content: [{ type: 'text', text: partial }] }],
-              attachmentChat: privateChat,
-              imageBytes,
             });
           } else if (baseHistory.length === 0) {
             chatSessions.delete(currentChatId);
           } else {
-            chatSessions.set(currentChatId, { history: baseHistory, attachmentChat: privateChat, imageBytes: baseSession?.imageBytes ?? 0 });
+            chatSessions.set(currentChatId, { ...baseSession, history: baseHistory, attachmentChat: privateChat, imageBytes: baseSession?.imageBytes ?? 0 });
           }
         }
         if (clientGone.signal.aborted) {
@@ -607,10 +620,10 @@ const server = http.createServer(async (req, res) => {
         });
         res.end(
           `${JSON.stringify({
-            error: toolCallError ? toolCallError.message : imageBytes > 0
+            error: toolCallError ? toolCallError.message : usesVision
               ? 'The model could not process this image conversation. Check that the configured model and gateway support image input, or try a smaller image.'
               : 'Something went wrong while processing your request. The error details have been logged.',
-            ...(toolCallError ? { code: toolCallError.code } : imageBytes > 0 ? { code: 'IMAGE_INPUT_FAILED' } : {}),
+            ...(toolCallError ? { code: toolCallError.code } : usesVision ? { code: 'IMAGE_INPUT_FAILED' } : {}),
           })}\n`
         );
       }

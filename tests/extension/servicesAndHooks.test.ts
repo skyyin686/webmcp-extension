@@ -187,6 +187,7 @@ test('content script - EXECUTE_TOOL passes object inputArgs, replies with errors
 
   const mockWindow: any = {
     location: { href: 'https://example.com' },
+    origin: 'https://example.com',
     addEventListener: () => {},
   };
   mockWindow.top = mockWindow;
@@ -205,7 +206,7 @@ test('content script - EXECUTE_TOOL passes object inputArgs, replies with errors
   });
   const forms = [makeForm('book_room', 'book_frame'), makeForm('cancel_room', 'cancel_frame')];
 
-  const mockTool = { name: 'book_room', window: mockWindow };
+  const mockTool = { name: 'book_room', window: mockWindow, inputSchema: { type: 'object' }, annotations: { consequentialHint: false } };
   globalThis.document = {
     forms,
     getElementsByName: (name: string) => {
@@ -281,6 +282,35 @@ test('content script - EXECUTE_TOOL passes object inputArgs, replies with errors
     assert.deepEqual(executedArgs.at(-1), privateArgs, 'approved private arguments still reach the tool');
     assert.doesNotMatch(JSON.stringify(debug), /private-file-sentinel/);
     assert.match(JSON.stringify(debug), /details omitted for attachment chat/);
+    const before = executedArgs.length;
+    for (const changed of [
+      { origin: 'https://other.example', schema: mockTool.inputSchema, consequential: false },
+      { origin: mockWindow.origin, schema: { type: 'object', required: ['evidence'] }, consequential: false },
+      { origin: mockWindow.origin, schema: mockTool.inputSchema, consequential: false },
+    ]) {
+      if (changed.origin === mockWindow.origin && changed.schema === mockTool.inputSchema) mockTool.annotations.consequentialHint = true;
+      const result = await new Promise((resolve) => {
+        messageListener!({ action: 'EXECUTE_TOOL', name: mockTool.name, inputArgs: privateArgs,
+          originalImageTool: changed, privateContent: true }, {}, resolve);
+      });
+      assert.deepEqual(result, { toolError: 'The image tool changed. Request it again before sending the original.' });
+      assert.equal(executedArgs.length, before);
+    }
+    mockTool.annotations.consequentialHint = false;
+    mockWindow.location.pathname = '/forms/live';
+    for (const extra of [
+      { pinnedPath: '/forms/old' }, { pinnedPath: '/forms/live', requireReadOnly: true },
+    ]) {
+      const result = await new Promise((resolve) => {
+        messageListener!({ action: 'EXECUTE_TOOL', name: mockTool.name, inputArgs: {},
+          originalImageTool: { origin: mockWindow.origin, schema: mockTool.inputSchema, consequential: false, ...extra },
+          privateContent: true }, {}, resolve);
+      });
+      assert.deepEqual(result, {
+        toolError: 'The image tool changed. Request it again before sending the original.', code: 'PINNED_TOOL_CHANGED',
+      });
+      assert.equal(executedArgs.length, before);
+    }
   } finally {
     globalThis.window = origWindow;
     globalThis.document = origDocument;

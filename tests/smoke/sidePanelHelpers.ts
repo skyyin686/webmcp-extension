@@ -263,6 +263,24 @@ export async function closeSidePanelForTest(sidebar: Page): Promise<chrome.sideP
   });
 }
 
+export async function addImage(sidebar: Page, file: { name: string; mediaType: string; data: string }, paste = false): Promise<void> {
+  await sidebar.evaluate((file, paste) => {
+    const bytes = Uint8Array.from(atob(file.data), (character) => character.charCodeAt(0));
+    const transfer = new DataTransfer();
+    transfer.items.add(new File([bytes], file.name, { type: file.mediaType }));
+    if (paste) {
+      const composer = document.querySelector<HTMLInputElement>('input.text-input__field');
+      if (!composer) throw new Error('Missing composer.');
+      composer.dispatchEvent(new ClipboardEvent('paste', { clipboardData: transfer, bubbles: true, cancelable: true }));
+    } else {
+      const input = document.querySelector<HTMLInputElement>('input[type="file"]');
+      if (!input) throw new Error('Missing file picker.');
+      input.files = transfer.files;
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+  }, file, paste);
+}
+
 /** Opens Settings from the toolbar and waits for the screen to mount. */
 export async function openSettings(sidebar: Page): Promise<void> {
   await clickOrThrow(sidebar, SELECTORS.settingsButton);

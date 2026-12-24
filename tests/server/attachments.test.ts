@@ -23,7 +23,10 @@ function close(server: http.Server): Promise<void> {
   return new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
 }
 
-test('real server preserves multimodal history, bounds image storage and keeps attachment data out of logs', { timeout: 90_000 }, async () => {
+for (const vision of [true, false]) test(vision
+  ? 'real server preserves multimodal history, bounds image storage and keeps attachment data out of logs'
+  : 'a text-only tool model can submit by reference without obtaining pixels or enabling vision',
+{ timeout: 90_000 }, async () => {
   const secret = 'private-attachment-sentinel';
   const fileName = 'private-sales.csv';
   const requests: Array<{ messages: Array<{ role: string; content: unknown }>; tools?: unknown[] }> = [];
@@ -81,7 +84,7 @@ test('real server preserves multimodal history, bounds image storage and keeps a
       WEBMCP_AUTH_TOKEN: token,
       WEBMCP_LOG_REDACT_BODIES: '0',
       ALLOWED_EXTENSION_ID: 'attachments-test',
-      WEBMCP_IMAGE_INPUT: '1',
+      WEBMCP_IMAGE_INPUT: vision ? '1' : '0',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -122,6 +125,27 @@ test('real server preserves multimodal history, bounds image storage and keeps a
       name: 'page_tool', description: 'A page tool',
       parameters: { type: 'object', properties: { value: { type: 'string' } } },
     }];
+    if (!vision) {
+      const image = await makeImage();
+      const blocked = await post({ chatId: 'no-vision', attachments: [image], tools });
+      assert.equal(blocked.status, 400);
+      assert.match(await blocked.text(), /Image input is not enabled/);
+      assert.equal(requests.length, 0);
+      const id = `att_${crypto.randomUUID()}`;
+      toolCallsNext = [{ id: 'call-with-id', name: 'page_tool', input: JSON.stringify({ value: id }) }];
+      const requested = await post({ chatId: 'no-vision', message: 'Submit this original.',
+        imageSubmission: { mode: 'submit', files: [{ name: image.name, id }] }, tools });
+      assert.equal(requested.status, 200);
+      assert.match(await requested.text(), /call-with-id/);
+      const continued = await post({ chatId: 'no-vision', toolResponses: [{
+        functionResponse: { id: 'call-with-id', name: 'page_tool', response: { result: 'Website tool completed.' } },
+      }], tools });
+      assert.equal(continued.status, 200);
+      assert.match(await continued.text(), /"done":true/);
+      assert.equal(requests.length, 2);
+      assert.ok(requests.every((request) => JSON.stringify(request).includes(id) && !JSON.stringify(request).includes(image.data)));
+      return;
+    }
     const publicReply = await post({ chatId: 'public', message: 'Public question.', attachments: [], tools });
     assert.match(await publicReply.text(), /Public response/);
     assert.ok(requests[0].tools?.length);
@@ -189,6 +213,37 @@ test('real server preserves multimodal history, bounds image storage and keeps a
     assert.match(await imageFollowUp.text(), /"done":true/);
     assert.equal(imageParts().length, 1, 'a text-only follow-up retains the original image exactly once');
 
+    const ref = { id: `att_${crypto.randomUUID()}`, name: 'original-receipt.png' };
+    const metadata = { mode: 'submit', files: [ref] };
+    callToolNext = true;
+    const fileOnly = await post({ chatId: 'image-chat', resume: true, message: 'Submit the original.', imageSubmission: metadata, tools });
+    assert.equal(fileOnly.status, 200);
+    assert.match(await fileOnly.text(), /"done":true/);
+    assert.equal(imageParts().length, 0, 'a metadata-only request must not replay even an earlier vision turn');
+    const submitted = JSON.stringify(requests.at(-1)?.messages);
+    assert.ok(submitted.includes(ref.id) && submitted.includes(ref.name));
+    assert.ok(!submitted.includes(image.data) && !submitted.includes(secret));
+    const fileResult = await post({ chatId: 'image-chat', toolResponses, attachmentChat: true, tools });
+    assert.match(await fileResult.text(), /"done":true/);
+    assert.equal(imageParts().length, 0, 'metadata-only is pinned to the entire tool loop, not just its first request');
+    const visionAgain = await post({ chatId: 'image-chat', resume: true, attachmentChat: true, message: 'Read the diagram again.' });
+    assert.match(await visionAgain.text(), /"done":true/);
+    assert.equal(imageParts().length, 1, 'the canonical vision history must not be destroyed by a metadata-only turn');
+    const fresh = await post({ chatId: 'metadata-fresh', message: 'Attach this original.', imageSubmission: metadata, tools });
+    assert.equal(fresh.status, 200, 'metadata alone can start a private chat');
+    await fresh.text();
+    const beforeRejected = requests.length;
+    for (const invalidRequest of [
+      { imageSubmission: metadata, attachments: [image] },
+      { imageSubmission: metadata, toolResponses },
+      { imageSubmission: { mode: 'submit', files: [{ ...ref, data: image.data }] } },
+    ]) {
+      const rejected = await post({ message: 'Submit the original.', ...invalidRequest });
+      assert.equal(rejected.status, 400);
+      await rejected.text();
+    }
+    assert.equal(requests.length, beforeRejected);
+
     failNext = true;
     const failedImageTurn = await post({ chatId: 'image-chat', resume: true, attachmentChat: true, message: 'Try another analysis.' });
     const imageFailure = await failedImageTurn.text();
@@ -253,7 +308,7 @@ test('real server preserves multimodal history, bounds image storage and keeps a
     const logText = await logResponse.text();
     assert.match(logText, /Public question/);
     assert.match(logText, /Public response/);
-    for (const privateText of [secret, fileName, image.name, image.data, 'Private follow-up.', 'Private failing question.']) {
+    for (const privateText of [secret, fileName, image.name, image.data, ref.name, ref.id, 'Private follow-up.', 'Private failing question.']) {
       assert.equal(logText.includes(privateText), false, 'neither requests, replies nor provider errors may leak');
       assert.equal(`${stdout}\n${stderr}`.includes(privateText), false, 'console output must also be redacted');
     }

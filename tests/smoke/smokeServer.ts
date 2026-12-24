@@ -4,6 +4,7 @@
  */
 
 import http from 'node:http';
+import type { ImageSubmission } from '../../shared/attachments.ts';
 
 /** A WebMCP tool registered by `/test-page`, as the side panel should list it. */
 export interface TestPageTool {
@@ -60,6 +61,7 @@ export interface FunctionResponse {
 export interface ChatRequestBody {
   message?: string;
   chatId?: string;
+  imageSubmission?: ImageSubmission;
   toolResponses?: Array<{ functionResponse: FunctionResponse }>;
   /** The tools the side panel declared to the model for this turn. */
   tools?: Array<{ name: string; description: string }>;
@@ -72,13 +74,15 @@ export interface ResetRequestBody {
   [key: string]: unknown;
 }
 
+type SmokeReply = ChatTurnReply | ((request: ChatRequestBody) => ChatTurnReply);
+
 export interface SmokeServer {
   baseUrl: string;
   /** Same handler on another port, so pages loaded from it are cross-origin to `baseUrl`. */
   frameBaseUrl: string;
   chatRequests: ChatRequestBody[];
   resetRequests: ResetRequestBody[];
-  enqueueReplies: (...replies: ChatTurnReply[]) => void;
+  enqueueReplies: (...replies: SmokeReply[]) => void;
   /** Queued replies no `/api/chat` request has consumed yet. */
   pendingReplyCount: () => number;
   /** Resolves once at least one `/api/chat/reset` request has arrived. */
@@ -276,7 +280,7 @@ const LONG_DESCRIPTION_HTML = `<!DOCTYPE html>
 export async function startSmokeServer(authToken: string): Promise<SmokeServer> {
   const chatRequests: ChatRequestBody[] = [];
   const resetRequests: ResetRequestBody[] = [];
-  const replyQueue: ChatTurnReply[] = [];
+  const replyQueue: SmokeReply[] = [];
   const resetListeners: Array<() => void> = [];
 
   let frameBaseUrl = '';
@@ -335,7 +339,8 @@ export async function startSmokeServer(authToken: string): Promise<SmokeServer> 
         }
 
         chatRequests.push(body);
-        const nextReply = replyQueue.shift() || {
+        const queued = replyQueue.shift();
+        const nextReply = (typeof queued === 'function' ? queued(body) : queued) || {
           chatId: body.chatId || 'smoke-chat-1',
           text: 'Default smoke reply.',
           functionCalls: [],
@@ -399,7 +404,7 @@ export async function startSmokeServer(authToken: string): Promise<SmokeServer> 
     frameBaseUrl,
     chatRequests,
     resetRequests,
-    enqueueReplies: (...replies: ChatTurnReply[]) => {
+    enqueueReplies: (...replies: SmokeReply[]) => {
       replyQueue.push(...replies);
     },
     pendingReplyCount: () => replyQueue.length,

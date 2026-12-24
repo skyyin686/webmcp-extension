@@ -6,6 +6,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { BuildOptions } from 'esbuild';
+import { parseSurveyDeployments } from '../shared/survey123Deployments.ts';
 
 /**
  * How the extension is built. Shared by `scripts/build.ts` and the Chrome
@@ -33,6 +34,7 @@ export interface ExtensionBuildConfig extends ContentScriptBuildConfig {
   authToken: string;
   /** Value injected as `process.env.WEBMCP_SERVER_URL`. */
   serverUrl: string;
+  survey123Deployments?: string;
   /**
    * The `npm run dev` reload server. When set, `extension/devReload.ts` is
    * added to the service worker with this as `process.env.WEBMCP_RELOAD_URL`,
@@ -57,7 +59,8 @@ export function createContentScriptBuildOptions({ rootDir, outDir }: ContentScri
 /**
  * The esbuild options for every bundle of the extension.
  */
-export function createBuildOptions({ rootDir, outDir, authToken, serverUrl, reloadUrl }: ExtensionBuildConfig): BuildOptions[] {
+export function createBuildOptions({ rootDir, outDir, authToken, serverUrl, reloadUrl, survey123Deployments }: ExtensionBuildConfig): BuildOptions[] {
+  parseSurveyDeployments(survey123Deployments);
   return [
     {
       entryPoints: [path.join(rootDir, 'extension/sidepanel/index.tsx')],
@@ -69,6 +72,7 @@ export function createBuildOptions({ rootDir, outDir, authToken, serverUrl, relo
       define: {
         'process.env.WEBMCP_AUTH_TOKEN': JSON.stringify(authToken),
         'process.env.WEBMCP_SERVER_URL': JSON.stringify(serverUrl),
+        'process.env.WEBMCP_SURVEY123_DEPLOYMENTS': JSON.stringify(survey123Deployments ?? ''),
       },
       ...(reloadUrl && { inject: [path.join(rootDir, 'extension/sidepanel/devBuildErrors.ts')] }),
     },
