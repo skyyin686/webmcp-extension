@@ -6,10 +6,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { isSurveyDeployment, parseSurveyDeployments } from '../../shared/survey123Deployments.ts';
-import { namedPhotoQuestion, routeImageIntent } from '../../extension/sidepanel/services/imageIntent.js';
 import { buildToolDecls } from '../../extension/sidepanel/services/toolEncoder.js';
 import {
-  prepareSurveyPhoto, readSurveySnapshot, surveyPhotoConsent, surveyPhotoReceipt, surveyPhotoTool,
+  namedPhotoQuestion, prepareSurveyPhoto, readSurveySnapshot, surveyPhotoConsent, surveyPhotoReceipt, surveyPhotoTool,
   surveyToolPairs, writeSurveyPhoto,
 } from '../../extension/sidepanel/services/survey123ImageAdapter.js';
 import { photoField, surveyInput, surveyTools, surveyValue } from '../survey123Fixtures.js';
@@ -54,11 +53,9 @@ test('only the complete Survey123 union and an empty read-only lookup in the sam
     'unmarked unions do not become generic image fields');
 });
 
-test('the quoted Chinese photo-field request selects file-only; extracting text or submitting a survey does not use that shortcut', () => {
-  const photo = { id: 'att_local', name: 'selected.png', size: 20 };
+test('a literal quoted destination names a Survey123 photo question, not a request to extract text or submit the survey', () => {
   const text = '把这张图片填写到“路灯整体照片”这一题中';
   assert.equal(namedPhotoQuestion(text), '路灯整体照片');
-  assert.deepEqual(routeImageIntent(text, [photo], [photo.id]), { kind: 'ready', choice: { mode: 'submit', ids: [photo.id] } });
   for (const other of ['把图片中的文字填写到“路灯整体照片”这一题中', `${text}，并提交调查`, `不要${text}`]) {
     assert.equal(namedPhotoQuestion(other), undefined);
   }

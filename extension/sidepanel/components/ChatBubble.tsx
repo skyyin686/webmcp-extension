@@ -12,7 +12,7 @@ import {
 } from './AllowToolPermissionCard.js';
 import { ToolCheckpointCard, type ToolCheckpointCardProps } from './ToolCheckpointCard.js';
 import { AttachmentList } from './AttachmentList.js';
-import { ImageChoiceCard, type ImageChoiceProps } from './ImageChoiceCard.js';
+import type { ImagePurpose } from '../../../shared/attachments.ts';
 import type { AttachmentDraft, PendingSurveyQuestion } from '../types/index.js';
 
 export interface ChatBubbleProps {
@@ -22,9 +22,9 @@ export interface ChatBubbleProps {
   toolbarProps?: ToolbarProps;
   attachments?: AttachmentDraft[];
   onRemoveAttachment?: (id: string) => void;
+  onImagePurposeChange?: (id: string, use: ImagePurpose) => void;
   attachmentError?: string | null;
   attachmentNotice?: string;
-  imageChoice?: ImageChoiceProps;
   surveyQuestion?: PendingSurveyQuestion | null;
   permissionProps?: AllowToolPermissionCardProps | null;
   /** Asks whether the agent may keep using tools, in the same place as a permission prompt. */
@@ -44,16 +44,16 @@ export function ChatBubble({
   toolbarProps = {},
   attachments = [],
   onRemoveAttachment,
+  onImagePurposeChange,
   attachmentError,
   attachmentNotice,
-  imageChoice,
   surveyQuestion,
   permissionProps = null,
   checkpointProps = null,
 }: ChatBubbleProps) {
   const classNames = ['chat-bubble'];
   if (showTab) classNames.push('chat-bubble--with-tab');
-  if (permissionProps || checkpointProps || imageChoice || surveyQuestion) classNames.push('chat-bubble--permission');
+  if (permissionProps || checkpointProps || surveyQuestion) classNames.push('chat-bubble--permission');
 
   return (
     <div className={classNames.join(' ')}>
@@ -62,8 +62,6 @@ export function ChatBubble({
         <AllowToolPermissionCard {...permissionProps} />
       ) : checkpointProps ? (
         <ToolCheckpointCard {...checkpointProps} />
-      ) : imageChoice ? (
-        <ImageChoiceCard key={imageChoice.question.key} {...imageChoice} />
       ) : surveyQuestion ? (
         <section className="tool-permission-card" aria-label="Choose a survey photo question">
           <h3 className="tool-permission-card__title">Choose the photo question</h3>
@@ -84,7 +82,7 @@ export function ChatBubble({
             toolbarProps.onAttachFiles(images);
           }}
         >
-          <AttachmentList attachments={attachments} onRemove={onRemoveAttachment} />
+          <AttachmentList attachments={attachments} onRemove={onRemoveAttachment} onImagePurposeChange={onImagePurposeChange} />
           {attachmentError && <p className="attachment__error" role="alert">{attachmentError}</p>}
           <TextInput {...textProps} />
           {attachmentNotice && <p className="attachment-notice">{attachmentNotice}</p>}

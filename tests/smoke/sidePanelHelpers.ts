@@ -281,6 +281,12 @@ export async function addImage(sidebar: Page, file: { name: string; mediaType: s
   }, file, paste);
 }
 
+export async function chooseImageUse(sidebar: Page, use: 'read' | 'submit' | 'both', index = 0): Promise<void> {
+  const selector = `.chat-bubble .attachment:nth-child(${index + 1}) select`;
+  await sidebar.waitForSelector(`${selector} option[value="${use}"]:not(:disabled)`);
+  assert.deepEqual(await sidebar.select(selector, use), [use]);
+}
+
 /** Opens Settings from the toolbar and waits for the screen to mount. */
 export async function openSettings(sidebar: Page): Promise<void> {
   await clickOrThrow(sidebar, SELECTORS.settingsButton);

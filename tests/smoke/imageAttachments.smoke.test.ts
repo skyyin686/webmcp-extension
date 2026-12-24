@@ -10,7 +10,7 @@ import sharp from 'sharp';
 import type { Page } from 'puppeteer-core';
 import { createSmokeSession, smokeSkipReason } from './chromeHarness.js';
 import {
-  addImage, clickOrThrow, closeSidePanelForTest, frame0ToolName, readPermissionCard, SELECTORS,
+  addImage, chooseImageUse, clickOrThrow, closeSidePanelForTest, frame0ToolName, readPermissionCard, SELECTORS,
   SIDEBAR_POLLING, submitPromptInSidebar,
 } from './sidePanelHelpers.js';
 import { NAMED_TOOLS } from './smokeServer.js';
@@ -77,6 +77,8 @@ test('Smoke - image selection, paste, previews, mixed messages, tools and image-
     });
     await sidebar.waitForFunction(() => document.querySelectorAll('.attachment[data-status="ready"]').length === 3, SIDEBAR_POLLING);
     assert.equal(server.chatRequests.length, 0, 'selection, paste and local preview must not upload images');
+    await chooseImageUse(sidebar, 'read');
+    assert.ok(await sidebar.$(`${SELECTORS.sendButton}:disabled`), 'the second image still needs a purpose');
 
     const other = await browser.newPage();
     await other.goto(`${server.baseUrl}/test-page`);
@@ -84,11 +86,14 @@ test('Smoke - image selection, paste, previews, mixed messages, tools and image-
     await page.bringToFront();
     await sidebar.waitForFunction(() => document.querySelectorAll('.attachment[data-status="ready"]').length === 3, SIDEBAR_POLLING);
     assert.deepEqual(await sidebar.evaluate(() => window.__imagePreviews?.revoked), []);
+    assert.deepEqual(await sidebar.$$eval('.attachment select', (selects) => selects.map((s) => (s as HTMLSelectElement).value)), ['read', '']);
+    await chooseImageUse(sidebar, 'read', 1);
 
     server.enqueueReplies(
       { functionCalls: [{ id: 'image-tool', name: frame0ToolName(NAMED_TOOLS.bookFlight.name), args: { flightCode: 'WM101' } }] },
       { text: 'Image task complete.' },
-      { text: 'The image is still part of the chat.' },
+      { text: 'Text follow-up complete.' },
+      { text: 'Selected picture received again.' },
     );
     await submitPromptInSidebar(sidebar, 'Read the images and notes');
     await readPermissionCard(sidebar);
@@ -107,11 +112,20 @@ test('Smoke - image selection, paste, previews, mixed messages, tools and image-
     assert.equal(server.chatRequests[1].attachments, undefined, 'tool results do not retransmit image attachments');
     assert.equal(server.chatRequests[1].attachmentChat, true);
     await submitPromptInSidebar(sidebar, 'Read the second image.');
-    await sidebar.waitForFunction(() => document.body.textContent?.includes('The image is still part of the chat.'), SIDEBAR_POLLING);
+    await sidebar.waitForFunction(() => document.body.textContent?.includes('Text follow-up complete.'), SIDEBAR_POLLING);
     assert.equal(server.chatRequests[2].attachments, undefined);
+    assert.equal(server.chatRequests[2].imageSubmission, undefined);
     assert.equal(server.chatRequests[2].resume, true);
     assert.equal(server.chatRequests[2].chatId, server.chatRequests[0].chatId);
     assert.deepEqual(await sidebar.evaluate(() => window.__imagePreviews?.revoked), []);
+
+    await clickOrThrow(sidebar, `button[aria-label="Use ${png.name} again"]`);
+    assert.ok(await sidebar.$(`${SELECTORS.sendButton}:disabled`), 'a reused image needs a new purpose');
+    await chooseImageUse(sidebar, 'read');
+    assert.equal(server.chatRequests.length, 3, 'use again only changes the draft');
+    await clickOrThrow(sidebar, SELECTORS.sendButton);
+    await sidebar.waitForFunction(() => document.body.textContent?.includes('Selected picture received again.'), SIDEBAR_POLLING);
+    assert.deepEqual(validateAttachments(server.chatRequests[3].attachments), [sentImages[1]]);
 
     await clickOrThrow(sidebar, SELECTORS.newChatButton);
     await sidebar.waitForFunction(() => window.__imagePreviews?.revoked.length === 2, SIDEBAR_POLLING);
@@ -119,15 +133,13 @@ test('Smoke - image selection, paste, previews, mixed messages, tools and image-
     await addImage(sidebar, webp);
     await sidebar.waitForSelector('.attachment[data-status="ready"] img');
     server.enqueueReplies({ text: 'WebP image received.' });
+    assert.ok(await sidebar.$(`${SELECTORS.sendButton}:disabled`));
+    await chooseImageUse(sidebar, 'read');
     await clickOrThrow(sidebar, SELECTORS.sendButton);
-    await sidebar.waitForSelector('.image-choice');
-    assert.equal(server.chatRequests.length, 3, 'image-only drafts need a purpose before sending pixels');
-    await clickOrThrow(sidebar, '.image-choice input[value="read"]');
-    await clickOrThrow(sidebar, '.image-choice button', 'Continue');
     await sidebar.waitForFunction(() => document.body.textContent?.includes('WebP image received.'), SIDEBAR_POLLING);
-    assert.equal(server.chatRequests[3].message, '');
-    assert.equal(validateAttachments(server.chatRequests[3].attachments)[0].kind, 'image');
-    assert.equal(server.chatRequests[3].resume, undefined);
+    assert.equal(server.chatRequests[4].message, '');
+    assert.equal(validateAttachments(server.chatRequests[4].attachments)[0].kind, 'image');
+    assert.equal(server.chatRequests[4].resume, undefined);
     await page.close();
     await sidebar.waitForFunction(() => window.__imagePreviews?.revoked.length === 3, SIDEBAR_POLLING);
 
@@ -138,7 +150,7 @@ test('Smoke - image selection, paste, previews, mixed messages, tools and image-
     await closeSidePanelForTest(sidebar);
     await sidebar.waitForFunction(() => window.__imagePreviews?.revoked.length === 4, SIDEBAR_POLLING);
     assert.equal(await sidebar.$('.attachment'), null);
-    assert.equal(server.chatRequests.length, 4);
+    assert.equal(server.chatRequests.length, 5);
   } finally {
     await session.close();
   }
@@ -173,6 +185,7 @@ test('Smoke - read fields, submit retained original bytes by ID, or explicitly d
       { functionCalls: [{ name: frame0ToolName(NAMED_TOOLS.bookFlight.name), args: { flightCode: '120' } }] },
       { text: 'Read and filled.' },
     );
+    await chooseImageUse(sidebar, 'read');
     await submitPromptInSidebar(sidebar, '根据这张凭证填写金额');
     await readPermissionCard(sidebar);
     assert.equal(await sidebar.$('.original-image-consent'), null);
@@ -188,6 +201,8 @@ test('Smoke - read fields, submit retained original bytes by ID, or explicitly d
       functionCalls: [{ name: '_0_submit_evidence', args: { amount: 120, evidence: body.imageSubmission?.files[0].id } }],
     }), { text: reply });
     enqueueUpload('First submission denied.');
+    await clickOrThrow(sidebar, `button[aria-label="Use ${file.name} again"]`);
+    await chooseImageUse(sidebar, 'submit');
     await submitPromptInSidebar(sidebar, '把之前的凭证作为附件提交');
     const card = await readPermissionCard(sidebar);
     assert.equal(card.toolName, 'submit_evidence');
@@ -204,6 +219,8 @@ test('Smoke - read fields, submit retained original bytes by ID, or explicitly d
     assert.equal(await page.evaluate(() => window.__executedTools?.length), 1);
 
     enqueueUpload('Original submitted.');
+    await clickOrThrow(sidebar, `button[aria-label="Use ${file.name} again"]`);
+    await chooseImageUse(sidebar, 'submit');
     await submitPromptInSidebar(sidebar, 'Upload receipt.jpg');
     await readPermissionCard(sidebar);
     await clickOrThrow(sidebar, SELECTORS.permissionUntilClose);
@@ -215,6 +232,7 @@ test('Smoke - read fields, submit retained original bytes by ID, or explicitly d
     await addImage(sidebar, { ...file, name: 'another.jpg' });
     await sidebar.waitForSelector('.chat-bubble .attachment[data-status="ready"]');
     enqueueUpload('Both paths complete.');
+    await chooseImageUse(sidebar, 'both');
     await submitPromptInSidebar(sidebar, '根据凭证填写金额，并把凭证附上');
     await sidebar.waitForFunction(() => document.body.textContent?.includes('Both paths complete.'), SIDEBAR_POLLING);
     const both = server.chatRequests.at(-2)!;
@@ -230,7 +248,7 @@ test('Smoke - read fields, submit retained original bytes by ID, or explicitly d
   }
 });
 
-test('Smoke - ambiguous same-name images wait locally and submit an ordered array of originals', { skip: smokeSkipReason(), timeout: 60_000 }, async () => {
+test('Smoke - same-name photos have separate choices and originals reach an array in composer order', { skip: smokeSkipReason(), timeout: 60_000 }, async () => {
   const session = await createSmokeSession({ dismissConsent: true });
   const { sidebar, server, page } = session;
   try {
@@ -254,20 +272,20 @@ test('Smoke - ambiguous same-name images wait locally and submit an ordered arra
     const noisy = await sharp(randomBytes(768 * 768 * 3), { raw: { width: 768, height: 768, channels: 3 } }).png().toBuffer();
     assert.ok(noisy.byteLength > 1024 * 1024);
     const large = { ...small, data: noisy.toString('base64') };
-    await addImage(sidebar, small);
     await addImage(sidebar, large);
+    await addImage(sidebar, small);
     await sidebar.waitForFunction(() => document.querySelectorAll('.attachment[data-status="ready"]').length === 2, SIDEBAR_POLLING);
     assert.match(await sidebar.$eval('.attachment-list', (list) => list.textContent ?? ''), /original submission only/);
-    await submitPromptInSidebar(sidebar, '处理一下这张图');
-    await sidebar.waitForSelector('.image-choice');
+    assert.ok(await sidebar.$('.attachment:first-child option[value="read"]:disabled'));
+    assert.ok(await sidebar.$('.attachment:first-child option[value="both"]:disabled'));
+    await chooseImageUse(sidebar, 'submit', 1);
+    assert.ok(await sidebar.$(`${SELECTORS.sendButton}:disabled`));
+    await chooseImageUse(sidebar, 'submit', 0);
     assert.equal(server.chatRequests.length, 0);
-    await clickOrThrow(sidebar, '.image-choice input[value="submit"]');
-    await sidebar.$$eval('.image-choice input[type="checkbox"]', (inputs) => (inputs[1] as HTMLInputElement).click());
-    await sidebar.$$eval('.image-choice input[type="checkbox"]', (inputs) => (inputs[0] as HTMLInputElement).click());
     server.enqueueReplies((body) => ({ functionCalls: [{
       name: '_0_upload_gallery', args: { photos: body.imageSubmission?.files.map((file) => file.id) },
     }] }), { text: 'Gallery complete.' });
-    await clickOrThrow(sidebar, '.image-choice button', 'Continue');
+    await submitPromptInSidebar(sidebar, '处理一下这张图');
     await readPermissionCard(sidebar);
     assert.equal(server.chatRequests[0].attachments, undefined);
     assert.equal(await sidebar.$$eval('.original-image-consent img', (images) => images.length), 2);

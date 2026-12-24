@@ -9,7 +9,7 @@ import assert from 'node:assert/strict';
 import type { ModelMessage, ToolCallPart } from 'ai';
 import { streamText } from 'ai';
 import { createGoogleGenerativeAI } from '@ai-sdk/google';
-import { appendTurnMessages, buildTools, getPendingToolCalls, hasPendingToolCalls } from '../../server/tools.ts';
+import { appendTurnMessages, buildTools, getPendingToolCalls, hasPendingToolCalls, omitPreviousImages } from '../../server/tools.ts';
 import { validateImageAttachments } from '../../server/attachments.ts';
 import { makeImage, paddedPng } from '../imageFixtures.js';
 
@@ -214,7 +214,7 @@ test('checkpoint refusals answer each pending server tool call', () => {
     [['c2', 'error-text'], ['c3', 'error-text']]);
 });
 
-test('mixed attachments preserve order, produce native image parts and survive later questions without duplication', async () => {
+test('mixed attachments preserve order and native image parts; later questions retain only their text', async () => {
   const image = await makeImage();
   await validateImageAttachments([image]);
   const history = appendTurnMessages([], {
@@ -229,8 +229,9 @@ test('mixed attachments preserve order, produce native image parts and survive l
   assert.deepEqual(Buffer.from(imagePart.data), Buffer.from(image.data, 'base64'));
   assert.equal(imagePart.mediaType, 'image/png');
   assert.equal(JSON.stringify(first.content.filter((part) => part.type === 'text')).includes(image.data), false);
-  const next = appendTurnMessages(history, { message: 'And its color?' });
-  assert.equal(next[0], first);
+  const next = appendTurnMessages(omitPreviousImages(history), { message: 'And its color?' });
+  assert.doesNotMatch(JSON.stringify(next[0]), /"type":"file"/);
+  assert.match(JSON.stringify(next[0]), /Look at the red rectangle/);
   assert.equal(next.length, 2);
   const imageOnly = appendTurnMessages([], { attachments: [image] });
   assert.ok(JSON.stringify(imageOnly).includes('"type":"file"'));

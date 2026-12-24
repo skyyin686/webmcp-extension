@@ -25,6 +25,17 @@ const MAX_EDGE = 2048;
 
 type SurveyWriter = WebMCPTool & { inputSchema: Schema };
 
+/** Match a quoted destination only after the user selects original-file submission. */
+export function namedPhotoQuestion(prompt: string): string | undefined {
+  const text = prompt.trim().replace(/[，,]\s*(?:也)?(?:不要|不用|不)(?:覆盖(?:已有|旧)?照片|提交(?:整份)?调查)[。.!！]?$/u, '')
+    .replace(/[，,]\s*(?:不要|不用|不)覆盖(?:已有|旧)?照片$/u, '');
+  const match = /^(?:请\s*)?(?:把|将)\s*(?:这张|选中的|当前的|该)?\s*(?:图片|照片|截图|原图|file)\s*(?:本身)?\s*(?:填写到|填入|填到|放入|添加到|上传到)\s*([“「‘"'])([^“”「」‘’"'\r\n]{1,256})([”」’"'])\s*(?:这一|这道|该|这个)?(?:题目|问题|题|字段)?(?:中|里|内)?[。.!！]?$/iu.exec(text) ??
+    /^(?:please\s+)?(?:put|place|attach|upload)\s+(?:this|the|my)\s+(?:original\s+)?(?:photo|image|file)\s+(?:in|into|to)\s+(?:the\s+)?(["'])([^"'\r\n]{1,256})(["'])\s+(?:field|question)[.!]?$/iu.exec(text);
+  if (!match) return undefined;
+  const closing: Record<string, string> = { '“': '”', '「': '」', '‘': '’', '"': '"', "'": "'" };
+  return closing[match[1]] === match[3] ? match[2].trim() || undefined : undefined;
+}
+
 function imageWriter(tool: WebMCPTool): tool is SurveyWriter {
   const root = tool.inputSchema;
   if (tool.name !== 'apply_answers' || root?.type !== 'object' || !exact(root.required, ['formSessionId', 'answers']) ||

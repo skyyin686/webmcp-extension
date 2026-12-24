@@ -7,7 +7,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import sharp from 'sharp';
 import { createSmokeSession, smokeSkipReason } from './chromeHarness.js';
-import { addImage, clickOrThrow, readPermissionCard, SELECTORS, SIDEBAR_POLLING, submitPromptInSidebar, waitForAttachedTabTools } from './sidePanelHelpers.js';
+import { addImage, chooseImageUse, clickOrThrow, readPermissionCard, SELECTORS, SIDEBAR_POLLING, submitPromptInSidebar, waitForAttachedTabTools } from './sidePanelHelpers.js';
 import { lookupSchema, photoField, surveyInput } from '../survey123Fixtures.js';
 
 interface SurveyFixture {
@@ -92,10 +92,15 @@ test('Smoke - fill one pinned Survey123 Image field, never overwrite or submit, 
     const bytes = await sharp({ create: { width: 90, height: 25, channels: 3, background: '#9c1010' } })
       .jpeg().withMetadata({ orientation: 6, exif: { IFD0: { Copyright: 'fixture-original-not-preview' } } }).toBuffer();
     const file = { name: 'original.jpg', mediaType: 'image/jpeg', data: bytes.toString('base64') };
+    const sendPhoto = async (reuse: boolean) => {
+      if (reuse) await clickOrThrow(sidebar, `button[aria-label="Use ${file.name} again"]`);
+      await chooseImageUse(sidebar, 'submit');
+      await submitPromptInSidebar(sidebar, prompt);
+    };
     await addImage(sidebar, file);
     await sidebar.waitForSelector('.attachment[data-status="ready"]');
     enqueue();
-    await submitPromptInSidebar(sidebar, prompt);
+    await sendPhoto(false);
     const card = await readPermissionCard(sidebar);
     assert.equal(card.toolName, 'apply_answers');
     assert.equal(await sidebar.$eval('.tool-permission-card__target span', (el) => el.textContent), origin);
@@ -117,7 +122,7 @@ test('Smoke - fill one pinned Survey123 Image field, never overwrite or submit, 
 
     // Use the same photo from this chat. A different form session invalidates a pending permission.
     enqueue();
-    await submitPromptInSidebar(sidebar, prompt);
+    await sendPhoto(true);
     await readPermissionCard(sidebar);
     await page.evaluate(() => { window.__surveyFixture.session = 'local-session-B'; });
     await clickOrThrow(sidebar, SELECTORS.permissionAllow);
@@ -125,7 +130,7 @@ test('Smoke - fill one pinned Survey123 Image field, never overwrite or submit, 
     assert.equal(await page.evaluate(() => window.__surveyFixture.writes.length), 1);
 
     enqueue();
-    await submitPromptInSidebar(sidebar, prompt);
+    await sendPhoto(true);
     await readPermissionCard(sidebar);
     await clickOrThrow(sidebar, SELECTORS.permissionDeny);
     await finished('Permission denied. No photo was sent');
@@ -133,7 +138,7 @@ test('Smoke - fill one pinned Survey123 Image field, never overwrite or submit, 
 
     await page.evaluate((path) => { window.__surveyFixture.photos[path] = 'existing-private-photo'; }, photoField.path);
     enqueue();
-    await submitPromptInSidebar(sidebar, prompt);
+    await sendPhoto(true);
     await readPermissionCard(sidebar);
     await clickOrThrow(sidebar, SELECTORS.permissionUntilClose);
     await finished('No photo was replaced.');
@@ -143,7 +148,7 @@ test('Smoke - fill one pinned Survey123 Image field, never overwrite or submit, 
     await page.evaluate(() => { window.__surveyFixture.duplicate = true; window.__surveyFixture.unknown = true; });
     enqueue();
     const beforeChoice = server.chatRequests.length;
-    await submitPromptInSidebar(sidebar, prompt);
+    await sendPhoto(true);
     const picker = '[aria-label="Choose a survey photo question"]';
     await sidebar.waitForSelector(picker);
     assert.equal(server.chatRequests.length, beforeChoice);
@@ -154,7 +159,7 @@ test('Smoke - fill one pinned Survey123 Image field, never overwrite or submit, 
 
     enqueue(true);
     await page.evaluate(() => { window.__surveyFixture.duplicate = false; });
-    await submitPromptInSidebar(sidebar, prompt);
+    await sendPhoto(true);
     await finished('did not request exactly one write');
     assert.equal(await page.evaluate(() => window.__surveyFixture.writes.length), 3);
     assert.equal(await page.evaluate(() => window.__surveyFixture.submissions), 0);

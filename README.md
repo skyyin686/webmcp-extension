@@ -163,7 +163,8 @@ shows how full it is, and long chats are summarized to make room.
 
 ### Attach files and images
 
-Click **Attach files** (the paperclip), select files, and click **Send**.
+Click **Attach files** (the paperclip) and select your files.
+For each image, choose its use beside the thumbnail. Then click **Send**.
 You can also paste an image into the composer. Images have a thumbnail you can
 click to inspect the prepared version at a larger size. Selection, pasting and
 previewing are local: nothing is uploaded until you send. Text and images may
@@ -185,11 +186,11 @@ be mixed in one message, and a message may contain only an image.
   not store originals on disk or send them to the companion server.
 - A request containing images may use up to **6 MiB of JSON**, including
   Base64 overhead. Requests without images keep the **1 MiB** limit.
-  Image history is limited to **16 MiB per chat**. These are storage limits,
+  The panel keeps up to **16 MiB of model-sized copies per chat**. These are storage limits,
   not a guarantee that every provider's context or image limits will accept a request.
 - Each tab keeps its own selected files and chat. Files must finish reading
-  before sending. A failed submission restores the draft for retry only if no
-  tool execution was attempted, to avoid accidentally repeating approved actions.
+  before sending. If a request fails before a tool runs, the panel restores the draft unless you started a new one.
+  It does not attach files from the failed request to a new draft.
 - **On-device model:** this backend currently accepts text attachments only.
   Selecting an image reports the limitation; it never switches to a server
   automatically. Model processing stays on the device; approving a page
@@ -202,8 +203,9 @@ be mixed in one message, and a message may contain only an image.
   server as native image input. For file-only submission, the model gets
   selected names and IDs, not pixels. The tool runs in the browser.
   A local companion server does not necessarily mean a local model.
-- Files are part of the conversation history, so follow-up questions do not
-  require selecting them again. Page tools are available. Unless a call is
+- Follow-up questions keep the text history, including previous answers. They do not send previous images.
+  To use an image again, click **Use again** on its message and choose its use in the composer.
+  Page tools are available. Unless a call is
   explicitly read-only with `{}` parameters, review its target website, tool
   name and full JSON parameters, then choose **Allow once**, **Don't allow** or
   **Allow and don't ask again until panel closes**. The last choice applies to
@@ -227,23 +229,21 @@ be mixed in one message, and a message may contain only an image.
 
 #### Read an image or submit the original
 
-The panel routes common Chinese and English instructions locally before it sends a model request.
+The choice beside each image controls where it goes. The words in your message do not change that choice.
 
-| Your request | What the model gets | What the tool gets |
+| Image use | What the model gets | What a compatible website tool can receive |
 |---|---|---|
-| “Read the receipt and fill in the amount.” | The prepared image | The amount, without a file |
-| “Submit receipt.jpg as evidence.” | The file name and attachment ID | The original file bytes |
-| “Read the receipt and attach the original.” | The prepared image and the file reference | The requested fields and the original |
+| Read with the model | A prepared copy | Extracted values, without the file |
+| Send original to website tool | The file name and attachment ID | The original file |
+| Both: read and send original | A prepared copy, the file name and attachment ID | Extracted values and the original file |
 
-If the purpose or file selection is unclear, choose the purpose and images in the side panel.
-For example, “use this image” with two receipts does not cause an upload.
-You can choose different images for reading and submission. Selection order determines array order.
-Canceling the choice leaves the draft in place. Nothing leaves the panel at this step.
+For example, choose **Read with the model** for a receipt and **Send original to website tool** for a photo.
+The model reads the receipt. Only the photo is available to the tool as a file.
+For an array of originals, the tool receives the files in the order shown in the composer.
+Remove any image you do not want to use. If every image is for the website only, the model gets no file contents, including text attachments.
 
-Only images from the current chat are available. For an earlier image, give its name or select it in the panel.
-If only an old preview remains, attach the original again. The extension never substitutes a preview for the original.
-File-only turns omit earlier images from every model request, including tool continuations.
-This cannot recall images that a previous reading request already sent.
+**Use again** adds the image to the current tab's draft. It does not send the image or copy its previous use.
+Typing an old file name or attachment ID does not select it. The extension never substitutes a preview for the original.
 
 Review the receiving origin, field, thumbnail and original byte count before granting a transfer.
 The original can contain location and other EXIF metadata. A previous panel grant for that origin and tool also covers original files.
@@ -301,7 +301,7 @@ The default list is empty. Do not list a shared origin if you cannot trust all a
 Query strings, fragments and wildcards are not deployment boundaries. For embedded forms, both the top page and the tool frame must match the list.
 The list does not affect ordinary WebMCP tools or tools that explicitly declare `x-webmcp-attachment`.
 
-Select the photo in chat and ask, for example, `把这张图片填写到“路灯整体照片”这一题中`.
+Select the photo and choose **Send original to website tool**. Name the destination, for example, `把这张图片填写到“路灯整体照片”这一题中`.
 The extension looks for `read_form` and the six-field image variant of `apply_answers` in the same document.
 It calls `read_form({})` without any file data. It matches the actual question label or path, not a guessed field name.
 If several labels match, choose the question by its path. You do not need to select the file again.
@@ -332,10 +332,9 @@ This setting declares capability; it cannot give a text-only model vision.
 Unsupported inputs and provider failures are reported rather than silently
 discarding the image.
 
-The extension sends each new image to the companion server once. The server
-includes the relevant image history in subsequent provider requests, which may
-incur image-processing/token charges again. No automatic OCR, cloud fallback
-or external image-hosting service is used.
+The server sends only the image copies selected for the current user message to the model.
+Tool calls for that message can use those copies. A new user message does not carry them forward.
+This does not recall images the model already received. The extension uses no automatic OCR, cloud fallback or external image host.
 
 ---
 

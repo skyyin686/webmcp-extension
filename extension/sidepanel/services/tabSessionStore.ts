@@ -10,7 +10,6 @@ import {
   type AttachmentDraft,
   type AttachmentSummary,
   type ChatMessage,
-  type ImageQuestion,
   type PendingToolCheckpoint,
   type PendingToolPermission,
   type PendingSurveyQuestion,
@@ -31,7 +30,6 @@ interface TabSessionState {
   attachments: AttachmentDraft[];
   attachmentError: string | null;
   attachmentChat: boolean;
-  imageQuestion: ImageQuestion | null;
   messages: ChatMessage[];
   busy: boolean;
   activityLog: ActivityEntry[];
@@ -59,7 +57,6 @@ const EMPTY_TAB_SESSION: TabSessionState = Object.freeze({
   attachments: [],
   attachmentError: null,
   attachmentChat: false,
-  imageQuestion: null,
   messages: Object.freeze([]) as unknown as ChatMessage[],
   busy: false,
   activityLog: Object.freeze([]) as unknown as ActivityEntry[],
@@ -83,7 +80,6 @@ interface TabSessionInternals {
   /** Identifies the conversation to whichever backend is holding it. */
   chatId?: string;
   hasModelHistory: boolean;
-  visionSentIds: Set<string>;
   abortController: AbortController | null;
   /** The activity of the turn in flight, for the message it ends up on. */
   turnLogs: ActivityEntry[];
@@ -97,7 +93,7 @@ function isUnchanged(previous: TabSessionState, next: TabSessionState): boolean 
   return (Object.keys(next) as Array<keyof TabSessionState>).every((key) => previous[key] === next[key]);
 }
 
-export function chatImages(state: Pick<TabSessionState, 'attachments' | 'messages'>): AttachmentSummary[] {
+function chatImages(state: Pick<TabSessionState, 'attachments' | 'messages'>): AttachmentSummary[] {
   const byId = new Map<string, AttachmentSummary>();
   for (const file of [...state.messages.flatMap((message) => message.attachments ?? []), ...state.attachments]) {
     if (file.kind === 'image') byId.set(file.id, file);
@@ -182,7 +178,7 @@ class TabSessionStore {
   getInternals(tabId: number): TabSessionInternals {
     let internals = this.internals.get(tabId);
     if (!internals) {
-      internals = { chatId: undefined, hasModelHistory: false, visionSentIds: new Set(), abortController: null, turnLogs: [] };
+      internals = { chatId: undefined, hasModelHistory: false, abortController: null, turnLogs: [] };
       this.internals.set(tabId, internals);
     }
     return internals;
@@ -221,7 +217,6 @@ class TabSessionStore {
       }
       internals.turnLogs = [];
       internals.hasModelHistory = false;
-      internals.visionSentIds.clear();
     }
     clearSessionToolPermissions(tabId);
     this.update(tabId, {
@@ -229,7 +224,6 @@ class TabSessionStore {
       attachments: [],
       attachmentError: null,
       attachmentChat: false,
-      imageQuestion: null,
       messages: [],
       activityLog: [],
       streamingText: '',

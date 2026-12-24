@@ -590,7 +590,7 @@ test('image previews remain alive while any draft or message owns them, then rel
     original: new Blob(['original-file']), vision: new Blob([new Uint8Array(100)]), mediaType: image.mediaType, width: 8, height: 4,
   };
   const summary = { id: 'preview-1', name: image.name, size: 100, kind: 'image' as const, preview: { url, width: 8, height: 4 }, localImage };
-  const draft = { ...summary, status: 'ready' as const, attachment: image };
+  const draft = { ...summary, status: 'ready' as const };
   try {
     tabSessions.update(1, { attachments: [draft] });
     tabSessions.update(1, { attachments: [], messages: [{ id: 1, role: 'user', text: '', attachments: [summary] }] });
@@ -614,7 +614,7 @@ test('image previews remain alive while any draft or message owns them, then rel
   }
 });
 
-test('metadata-only submission stops locally for unmarked tools, preview-only images and IDs from another tab', async () => {
+test('reusing a photo needs a local file from this chat, an explicit purpose and a compatible tool for submission', async () => {
   resetTabSessions();
   const backend = installBackend([]);
   const image = await makeImage();
@@ -624,18 +624,27 @@ test('metadata-only submission stops locally for unmarked tools, preview-only im
     const tab = readSession(1);
     tab.setUserPrompt('Upload the image');
     tabSessions.update(1, { tools: [BOOK_TOOL], messages: [{ id: 1, role: 'user', text: 'Read', attachments: [historyImage] }] });
-    await tab.handleSendPrompt();
-    assert.match(readSession(1).attachmentError ?? '', /original file is not available/);
+    tab.handleReuseImage(id);
+    assert.match(readSession(1).attachmentError ?? '', /not available in this chat/);
+    assert.deepEqual(readSession(1).attachments, []);
     tabSessions.update(1, { messages: [{ id: 1, role: 'user', text: 'Read', attachments: [{ ...historyImage, localImage: {
       mediaType: image.mediaType, original: new Blob([Buffer.from(image.data, 'base64')]), width: 8, height: 4,
     } }] }] });
+    tab.handleReuseImage(id);
+    await tab.handleSendPrompt();
+    assert.match(readSession(1).attachmentError ?? '', /Choose how to use each image/);
+    tab.setImagePurpose(id, 'submit');
     await tab.handleSendPrompt();
     assert.match(readSession(1).attachmentError ?? '', /No tool on this page/);
     const other = readSession(2);
+    other.handleReuseImage(id);
+    assert.match(readSession(2).attachmentError ?? '', /not available in this chat/);
+    assert.equal(backend.requests.length, 0);
     other.setUserPrompt(`Submit the original image ${id}`);
     await other.handleSendPrompt();
-    assert.match(readSession(2).attachmentError ?? '', /no matching original image in this chat/);
-    assert.deepEqual(backend.requests, []);
+    assert.equal(backend.requests.length, 1, 'text alone is a normal prompt, even when it names an attachment ID');
+    assert.equal(backend.requests[0].imageSubmission, undefined);
+    assert.equal(backend.requests[0].attachments, undefined);
   } finally {
     resetTabSessions();
     backend.restore();
@@ -674,9 +683,12 @@ test('Survey123 rejects model-supplied paths and overwrite tokens, and consequen
     applyToolPermissionDecision('allowUntilClose', { origin, verifiedOrigin: origin, toolName: 'apply_answers', tabId: 1 });
     const tab = readSession(1, { sensitiveActionAlerts: false });
     const prompt = 'Put this photo in the "Fixture photo" question';
+    tab.setImagePurpose(id, 'submit');
     tab.setUserPrompt(prompt);
     await tab.handleSendPrompt();
     assert.match(readSession(1).messages.at(-1)?.text ?? '', /No image was sent/);
+    tab.handleReuseImage(id);
+    tab.setImagePurpose(id, 'submit');
     tab.setUserPrompt(prompt);
     turn = tab.handleSendPrompt();
     await waitFor(() => readSession(1).pendingPermission !== null, 'irreversible photo consent despite stored grant');
@@ -740,7 +752,11 @@ test('combined requests keep separate read and submit selections and honor exist
     });
     tabSessions.update(1, { tools: [tool], attachments: [front, back] });
     const tab = readSession(1, { sensitiveActionAlerts: false });
-    tab.setUserPrompt('Read front.png and upload back.png');
+    tab.setImagePurpose(front.id, 'read');
+    tab.setUserPrompt('Read back.png and upload front.png');
+    await tab.handleSendPrompt();
+    assert.equal(backend.requests.length, 0, 'even an explicit prompt cannot choose the other image purpose');
+    tab.setImagePurpose(back.id, 'submit');
     turn = tab.handleSendPrompt();
     await waitFor(() => executionsIn(browser).length > 0 || readSession(1).pendingPermission !== null, 'existing grant or prompt');
     assert.equal(readSession(1).pendingPermission, null);
@@ -751,6 +767,11 @@ test('combined requests keep separate read and submit selections and honor exist
     assert.deepEqual(executionsIn(browser)[0].message.inputArgs, { picture: { name: back.name, mediaType: img.mediaType, data } });
     assert.ok(!JSON.stringify(backend.requests).includes(data));
     tabSessions.update(1, { tools: [{ ...tool, consequentialHint: true }] });
+    tab.handleReuseImage(back.id);
+    tab.handleReuseImage(back.id);
+    assert.equal(readSession(1).attachments.length, 1, 'use again cannot duplicate a draft');
+    assert.equal(readSession(1).attachments[0].use, undefined, 'use again does not copy previous permission to submit');
+    tab.setImagePurpose(back.id, 'submit');
     tab.setUserPrompt('Upload back.png');
     turn = tab.handleSendPrompt();
     await waitFor(() => readSession(1).pendingPermission !== null, 'consequential original-file consent');
@@ -767,28 +788,42 @@ test('combined requests keep separate read and submit selections and honor exist
   }
 });
 
-test('invalid model tool calls show an actionable error and keep image drafts without running or retrying page actions', async (t) => {
+test('invalid model calls restore the failed image draft for retry but never attach it to a new question', async (t) => {
   t.mock.method(console, 'error', () => {});
   resetTabSessions();
   const browser = installTestChrome();
   const message = 'The model requested an unavailable tool or malformed tool input. These calls were not run.';
-  const backend = installBackend([() => new Response(`${JSON.stringify({ error: message, code: 'INVALID_TOOL_CALL' })}\n`, {
+  const failure = () => new Response(`${JSON.stringify({ error: message, code: 'INVALID_TOOL_CALL' })}\n`, {
     headers: { 'Content-Type': 'application/x-ndjson' },
-  })]);
+  });
+  const backend = installBackend([failure, () => {
+    readSession(1).setUserPrompt('A new text-only question');
+    return failure();
+  }]);
   try {
     const image = await makeImage();
+    const blob = new Blob([Buffer.from(image.data, 'base64')], { type: image.mediaType });
     tabSessions.update(1, {
       tools: [BOOK_TOOL],
-      attachments: [{ id: 'image-draft', name: image.name, size: 100, kind: 'image', status: 'ready', attachment: image }],
+      attachments: [{ id: 'image-draft', name: image.name, size: blob.size, kind: 'image', status: 'ready', use: 'read',
+        preview: { url: URL.createObjectURL(blob), width: image.width, height: image.height },
+        localImage: { original: blob, vision: blob, mediaType: image.mediaType, width: image.width, height: image.height },
+      }],
     });
     const tab = readSession(1);
     tab.setUserPrompt('Read the image and fill in the fields');
     await tab.handleSendPrompt();
     assert.equal(readSession(1).messages.at(-1)?.text, message);
     assert.equal(readSession(1).attachments[0].status, 'ready');
+    assert.equal(readSession(1).attachments[0].use, 'read');
     assert.equal(readSession(1).userPrompt, 'Read the image and fill in the fields');
     assert.equal(tabSessions.getInternals(1).hasModelHistory, false);
     assert.equal(backend.requests.length, 1, 'no automatic retry of the task');
+    await tab.handleSendPrompt();
+    assert.equal(readSession(1).userPrompt, 'A new text-only question');
+    assert.deepEqual(readSession(1).attachments, []);
+    await tab.handleSendPrompt();
+    assert.equal(backend.requests[2].attachments, undefined);
     assert.deepEqual(executionsIn(browser), []);
   } finally {
     resetTabSessions();

@@ -19,7 +19,7 @@ import {
 } from '../shared/attachments.ts';
 import { validateImageAttachments } from './attachments.ts';
 import { describeModel, loadProviders } from './providers.ts';
-import { appendTurnMessages, buildTools, getPendingToolCalls, hasPendingToolCalls } from './tools.ts';
+import { appendTurnMessages, buildTools, getPendingToolCalls, hasPendingToolCalls, omitPreviousImages } from './tools.ts';
 import type { ToolDeclaration, ToolResponse } from './tools.ts';
 import {
   loadDotEnv,
@@ -415,19 +415,19 @@ const server = http.createServer(async (req, res) => {
       if (privateChat && message !== undefined && typeof message !== 'string') {
         throw httpError(400, 'A message accompanying attachments must be text.');
       }
-      if (attachments.length > 0 && Array.isArray(toolResponses) && toolResponses.length > 0) {
+      const toolContinuation = Array.isArray(toolResponses) && toolResponses.length > 0;
+      if (attachments.length > 0 && toolContinuation) {
         throw httpError(400, 'Attach files to a user message, not to tool results.');
       }
       if (privateChat && !baseSession && attachments.length === 0 && !imageSubmission) {
         throw httpError(409, 'This attachment chat is no longer on the server. Start a new chat and attach the files again.');
       }
-      const imageBytes = (baseSession?.imageBytes ?? 0) + attachmentImageBytes(attachments);
+      const retainedImageBytes = toolContinuation ? baseSession?.imageBytes ?? 0 : 0;
+      const imageBytes = retainedImageBytes + attachmentImageBytes(attachments);
       if (imageBytes > MAX_CHAT_IMAGE_BYTES) {
         throw httpError(413, 'Images in one chat must total 16 MiB or less. Start a new chat to attach more images.');
       }
-      const metadataOnly = imageSubmission?.mode === 'submit' ||
-        (toolResponses !== undefined && baseSession?.metadataStart !== undefined);
-      const usesVision = !metadataOnly && imageBytes > 0;
+      const usesVision = imageBytes > 0;
       if (usesVision && !providerConfig.imageInput) {
         throw httpError(400, providerConfig.imageInputProblem || 'Image input is not enabled for this model.');
       }
@@ -448,7 +448,7 @@ const server = http.createServer(async (req, res) => {
         return;
       }
 
-      if (message === undefined && attachments.length === 0 && (!Array.isArray(toolResponses) || toolResponses.length === 0)) {
+      if (message === undefined && attachments.length === 0 && !toolContinuation) {
         const problem = 'A chat turn needs a `message`, attachments or `toolResponses`.';
         recordServerLog({
           method: req.method,
@@ -463,7 +463,7 @@ const server = http.createServer(async (req, res) => {
         return;
       }
 
-      let baseHistory = baseSession?.history;
+      let baseHistory = baseSession?.history ?? [];
 
       if (message === undefined && attachments.length === 0 && !hasPendingToolCalls(baseHistory)) {
         const problem = baseSession
@@ -492,12 +492,11 @@ const server = http.createServer(async (req, res) => {
         storedImageBytes -= chatSessions.get(oldestKey)!.imageBytes;
         chatSessions.delete(oldestKey);
       }
-      baseHistory ??= [];
+      if (!toolContinuation && baseSession?.imageBytes) baseHistory = omitPreviousImages(baseHistory);
 
       const nextHistory = appendTurnMessages(baseHistory, { message, attachments, imageSubmission, toolResponses });
-      const metadataStart = metadataOnly
-        ? imageSubmission ? nextHistory.length - 1 : baseSession?.metadataStart
-        : undefined;
+      const metadataStart = imageSubmission?.mode === 'submit' ? nextHistory.length - 1
+        : toolContinuation ? baseSession?.metadataStart : undefined;
       const nextSession = { history: nextHistory, attachmentChat: privateChat, imageBytes, metadataStart };
       chatSessions.delete(currentChatId);
       chatSessions.set(currentChatId, nextSession);
@@ -596,7 +595,7 @@ const server = http.createServer(async (req, res) => {
           } else if (baseHistory.length === 0) {
             chatSessions.delete(currentChatId);
           } else {
-            chatSessions.set(currentChatId, { ...baseSession, history: baseHistory, attachmentChat: privateChat, imageBytes: baseSession?.imageBytes ?? 0 });
+            chatSessions.set(currentChatId, { ...baseSession, history: baseHistory, attachmentChat: privateChat, imageBytes: retainedImageBytes });
           }
         }
         if (clientGone.signal.aborted) {

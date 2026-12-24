@@ -78,9 +78,8 @@ export function App() {
     attachments,
     attachmentError,
     attachmentChat,
-    imageQuestion,
-    chooseImages,
-    cancelImageQuestion,
+    setImagePurpose,
+    handleReuseImage,
     handleAddAttachments,
     handleRemoveAttachment,
     messages,
@@ -98,7 +97,8 @@ export function App() {
   // The agent is waiting on the user: to allow a tool, or to keep using tools.
   const waitingOnUser = Boolean(pendingPermission || pendingCheckpoint || pendingSurveyQuestion);
   const hasInput = Boolean(userPrompt.trim() || attachments.length > 0);
-  const attachmentsReady = attachments.every((file) => file.status === 'ready');
+  const attachmentsReady = attachments.every((file) => file.status === 'ready' && (file.kind !== 'image' || file.use));
+  const reuseDisabled = (id: string) => busy || attachments.some((file) => file.id === id);
 
   const handleToggleOnDeviceModel = () => {
     // Switching backends mid-response would pull the conversation out from
@@ -234,7 +234,7 @@ export function App() {
                         return (
                           <div key={msg.id} className="user-bubble">
                             {msg.text}
-                            <AttachmentList attachments={msg.attachments ?? []} />
+                            <AttachmentList attachments={msg.attachments ?? []} onReuse={handleReuseImage} reuseDisabled={reuseDisabled} />
                           </div>
                         );
                       }
@@ -326,14 +326,14 @@ export function App() {
 
               <ChatBubble
                 surveyQuestion={pendingSurveyQuestion}
-                imageChoice={imageQuestion ? { question: imageQuestion, onChoose: chooseImages, onCancel: cancelImageQuestion } : undefined}
+                onImagePurposeChange={setImagePurpose}
                 attachments={attachments}
                 onRemoveAttachment={handleRemoveAttachment}
                 attachmentError={attachmentError}
                 attachmentNotice={attachmentChat || attachments.length > 0
                   ? `${onDeviceModel
                     ? 'Files are processed on this device.'
-                    : "Reading uses the server's configured model. File-only image submission gives the model names and IDs, not images."} Page tools may share file data. Calls need confirmation unless read-only with no parameters or explicitly allowed until this panel closes. Irreversible actions always ask.`
+                    : "Reading uses the server's configured model. If all images are for the website only, the model gets their names and IDs but no file contents."} Page tools may share file data. Calls need confirmation unless read-only with no parameters or explicitly allowed until this panel closes. Irreversible actions always ask.`
                   : undefined}
                 showTab={Boolean(domain && domain !== 'New Tab')}
                 tabProps={{

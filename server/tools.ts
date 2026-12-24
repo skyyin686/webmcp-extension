@@ -123,6 +123,16 @@ export interface ChatTurn {
   toolResponses?: ToolResponse[];
 }
 
+/** Keep the conversation text, not the pixels, when the next user message starts. */
+export function omitPreviousImages(history: ModelMessage[]): ModelMessage[] {
+  return history.map((message) => {
+    if (message.role !== 'user' || !Array.isArray(message.content)) return message;
+    return { ...message, content: message.content.map((part) =>
+      part.type === 'file' && part.mediaType.startsWith('image/')
+        ? { type: 'text', text: '[Image omitted from later turns.]' } : part) };
+  });
+}
+
 /**
  * Appends either a user prompt or tool execution results to a conversation's
  * `ModelMessage[]` history, settling any unanswered tool calls first so

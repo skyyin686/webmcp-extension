@@ -24,7 +24,7 @@ function close(server: http.Server): Promise<void> {
 }
 
 for (const vision of [true, false]) test(vision
-  ? 'real server preserves multimodal history, bounds image storage and keeps attachment data out of logs'
+  ? 'real server scopes pixels to one user message and its tool calls, bounds image storage and redacts logs'
   : 'a text-only tool model can submit by reference without obtaining pixels or enabling vision',
 { timeout: 90_000 }, async () => {
   const secret = 'private-attachment-sentinel';
@@ -209,9 +209,18 @@ for (const vision of [true, false]) test(vision
     assert.equal(imageToolResult.status, 200);
     assert.match(await imageToolResult.text(), /"done":true/);
     assert.equal(imageParts().length, 1, 'tool rounds keep the original image without duplicating it');
-    const imageFollowUp = await post({ chatId: 'image-chat', resume: true, attachmentChat: true, message: 'And the color?' });
+    const nextImage = await makeImage('webp');
+    const replacement = await post({ chatId: 'image-chat', resume: true, message: 'Inspect only this image.', attachments: [nextImage] });
+    assert.match(await replacement.text(), /"done":true/);
+    assert.deepEqual(imageParts(), [{ type: 'image_url', image_url: { url: `data:image/webp;base64,${nextImage.data}` } }]);
+    callToolNext = true;
+    const imageFollowUp = await post({ chatId: 'image-chat', resume: true, attachmentChat: true, message: 'And the color?', tools });
     assert.match(await imageFollowUp.text(), /"done":true/);
-    assert.equal(imageParts().length, 1, 'a text-only follow-up retains the original image exactly once');
+    assert.equal(imageParts().length, 0, 'a text-only follow-up does not send earlier pixels');
+    assert.ok(JSON.stringify(requests.at(-1)?.messages).includes(secret), 'text history remains available');
+    const textContinuation = await post({ chatId: 'image-chat', toolResponses, tools });
+    assert.match(await textContinuation.text(), /"done":true/);
+    assert.equal(imageParts().length, 0, 'tool results cannot reintroduce pixels from another user message');
 
     const ref = { id: `att_${crypto.randomUUID()}`, name: 'original-receipt.png' };
     const metadata = { mode: 'submit', files: [ref] };
@@ -228,7 +237,10 @@ for (const vision of [true, false]) test(vision
     assert.equal(imageParts().length, 0, 'metadata-only is pinned to the entire tool loop, not just its first request');
     const visionAgain = await post({ chatId: 'image-chat', resume: true, attachmentChat: true, message: 'Read the diagram again.' });
     assert.match(await visionAgain.text(), /"done":true/);
-    assert.equal(imageParts().length, 1, 'the canonical vision history must not be destroyed by a metadata-only turn');
+    assert.equal(imageParts().length, 0, 'asking for the diagram does not reselect it');
+    const reselected = await post({ chatId: 'image-chat', message: 'Read it again.', attachments: [image] });
+    assert.match(await reselected.text(), /"done":true/);
+    assert.deepEqual(imageParts(), [{ type: 'image_url', image_url: { url: `data:image/png;base64,${image.data}` } }]);
     const fresh = await post({ chatId: 'metadata-fresh', message: 'Attach this original.', imageSubmission: metadata, tools });
     assert.equal(fresh.status, 200, 'metadata alone can start a private chat');
     await fresh.text();
@@ -245,7 +257,7 @@ for (const vision of [true, false]) test(vision
     assert.equal(requests.length, beforeRejected);
 
     failNext = true;
-    const failedImageTurn = await post({ chatId: 'image-chat', resume: true, attachmentChat: true, message: 'Try another analysis.' });
+    const failedImageTurn = await post({ chatId: 'image-chat', resume: true, message: 'Try another analysis.', attachments: [image] });
     const imageFailure = await failedImageTurn.text();
     assert.match(imageFailure, /IMAGE_INPUT_FAILED/);
     assert.match(imageFailure, /model and gateway support image input/);
@@ -330,39 +342,28 @@ for (const vision of [true, false]) test(vision
     assert.ok(requests.at(-1)?.tools?.length, 'reset restores normal page-tool chats');
     assert.equal(JSON.stringify(requests.at(-1)?.messages).includes(secret), false);
 
-    // Keep only the latest captured model request while exercising real byte budgets.
+    // This fixture server is private to the test. Start its byte budget at zero.
+    await (await post({}, '/api/chat/reset')).text();
     const fullImage = paddedPng(image, 1024 * 1024);
-    for (let turn = 0; turn < 6; turn++) {
-      const count = turn < 5 ? 3 : 1;
+    const postImages = async (chatId: string, count: number, resume = false) => {
       const response = await post({
-        chatId: 'image-budget', resume: turn > 0,
-        attachments: Array.from({ length: count }, () => fullImage),
+        chatId, resume, attachments: Array.from({ length: count }, () => fullImage),
       });
       assert.equal(response.status, 200);
       assert.match(await response.text(), /"done":true/);
-      requests.splice(0, requests.length - 1);
-    }
-    const tooManyImages = await post({ chatId: 'image-budget', resume: true, attachments: [fullImage] });
-    assert.equal(tooManyImages.status, 413);
-    assert.match(await tooManyImages.text(), /16 MiB/);
-    for (const chatId of ['image-budget-2', 'image-budget-3', 'image-budget-4']) {
-      for (let turn = 0; turn < 6; turn++) {
-        const response = await post({
-          chatId, resume: turn > 0,
-          attachments: Array.from({ length: turn < 5 ? 3 : 1 }, () => fullImage),
-        });
-        assert.equal(response.status, 200);
-        assert.match(await response.text(), /"done":true/);
-        requests.splice(0, requests.length - 1);
-      }
-    }
-    const atCapacity = await post({ chatId: 'image-budget', resume: true, message: 'Keep this chat active.' });
-    assert.equal(atCapacity.status, 200, 'four 16 MiB image histories fit exactly');
-    await atCapacity.text();
-    requests.splice(0, requests.length - 1);
-    const overflow = await post({ chatId: 'extra-image-chat', attachments: [fullImage] });
-    assert.equal(overflow.status, 200);
-    await overflow.text();
+      assert.equal(imageParts().length, count);
+      requests.length = 0;
+    };
+    await postImages('image-budget', 3);
+    for (let chat = 1; chat < 21; chat++) await postImages(`image-budget-${chat}`, 3);
+    await postImages('last-MiB', 1);
+    await postImages('image-budget', 3, true); // Replacing this turn at exactly 64 MiB does not evict a chat.
+    const textAtCapacity = await post({ chatId: 'image-budget-1', resume: true, message: 'Continue without the photos.' });
+    assert.equal(textAtCapacity.status, 200, 'the next oldest chat was not evicted');
+    assert.match(await textAtCapacity.text(), /"done":true/);
+    assert.equal(imageParts().length, 0);
+    await postImages('freed-space', 3);
+    await postImages('extra-image-chat', 1);
     const evicted = await post({ chatId: 'image-budget-2', resume: true, attachments: [image] });
     assert.equal(evicted.status, 409, 'the least recently used chat is evicted above 64 MiB, even when resuming with new images');
     await evicted.text();

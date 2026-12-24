@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import type { Attachment, ImageAttachment, ImagePurpose, ImageSubmission } from '../../../shared/attachments.ts';
+import type { Attachment, ImageAttachment, ImagePurpose, ImageSubmission, TextAttachment } from '../../../shared/attachments.ts';
 
 export interface WebMCPTool {
   name: string;
@@ -90,25 +90,11 @@ export interface AttachmentSummary {
   localImage?: { original: Blob; mediaType: ImageAttachment['mediaType']; width: number; height: number; vision?: Blob };
 }
 
-export type AttachmentDraft = AttachmentSummary & (
+export type AttachmentDraft = Omit<AttachmentSummary, 'use'> & { use?: ImagePurpose } & (
   | { status: 'reading' }
-  | { status: 'ready'; attachment?: Attachment }
+  | { status: 'ready'; attachment?: TextAttachment }
   | { status: 'error'; error: string }
 );
-
-export interface ImageChoice {
-  mode: ImagePurpose;
-  ids: string[];
-  /** In a combined request these images go to the model; ids are the originals for the website. */
-  readIds?: string[];
-}
-
-export interface ImageQuestion {
-  key: string;
-  suggestedMode?: ImagePurpose;
-  images: AttachmentSummary[];
-  ids: string[];
-}
 
 export interface AttachmentToolConsent {
   /** Verified origin of the document that will receive the call, including iframe tools. */
