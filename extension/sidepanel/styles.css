@@ -1840,9 +1840,20 @@ main {
   outline-offset: 1px;
 }
 
+.survey-photo-choice {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 4px 8px;
+  width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.survey-photo-choice img { object-fit: contain; }
+.survey-photo-choice select { grid-column: 1 / -1; max-width: 100%; }
+
 /* The lesser-used choice, so it sits below the pair and is drawn more quietly. */
 .tool-permission-card__btn--always,
-.tool-permission-card__btn--question,
 .tool-permission-card__btn--until-close {
   width: 100%;
   flex: none;
@@ -1857,13 +1868,11 @@ main {
 }
 
 .tool-permission-card__btn--always:hover,
-.tool-permission-card__btn--question:hover,
 .tool-permission-card__btn--until-close:hover {
   background-color: var(--color-surface-container);
 }
 
 .tool-permission-card__btn--always:active,
-.tool-permission-card__btn--question:active,
 .tool-permission-card__btn--until-close:active {
   background-color: var(--color-outline);
 }

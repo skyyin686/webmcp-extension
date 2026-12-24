@@ -24,7 +24,7 @@ import { MAX_TOOL_RESPONSE_CHARS } from '../../extension/sidepanel/services/tool
 import { DEFAULT_TOOL_ROUND_LIMITS, ToolRoundLimitError } from '../../extension/sidepanel/services/toolRoundLimits.js';
 import { type ChatTurnRequest, type WebMCPTool } from '../../extension/sidepanel/types/index.js';
 import { makeImage, withPngChunk } from '../imageFixtures.js';
-import { photoField, surveyTools } from '../survey123Fixtures.js';
+import { modelPhotoQuestions, photoField, surveyTools } from '../survey123Fixtures.js';
 
 const BOOK_TOOL: WebMCPTool = {
   name: 'book_table',
@@ -130,7 +130,7 @@ function sseResponse(reply: {
  * Serves one scripted reply per chat turn, and remembers the requests so a
  * test can check which conversation each turn belonged to.
  */
-function installBackend(replies: Array<Record<string, unknown> | (() => Response | Promise<Response>)>): {
+function installBackend(replies: Array<Record<string, unknown> | ((request: ChatTurnRequest) => Response | Promise<Response>)>): {
   requests: Array<Record<string, unknown>>;
   resets: Array<Record<string, unknown>>;
   restore: () => void;
@@ -150,7 +150,7 @@ function installBackend(replies: Array<Record<string, unknown> | (() => Response
     }
     requests.push(body);
     const nextReply = replies[turn++] ?? { text: 'done', functionCalls: [] };
-    if (typeof nextReply === 'function') return nextReply();
+    if (typeof nextReply === 'function') return nextReply(body);
     const reply = nextReply as {
       chatId?: string;
       text?: string;
@@ -660,9 +660,11 @@ test('Survey123 rejects model-supplied paths and overwrite tokens, and consequen
   const id = `att_${crypto.randomUUID()}`;
   const image = await makeImage();
   const backend = installBackend([
-    { functionCalls: [{ name: '_0_apply_answers', args: { attachmentId: id, path: '/different', overwriteToken: 'unwanted' } }] },
+    { functionCalls: [{ name: 'match_survey_photos', args: { attachmentId: id, path: '/different', overwriteToken: 'unwanted' } }] },
     { text: 'Do not display an unsupported completion claim.' },
-    { functionCalls: [{ name: '_0_apply_answers', args: { attachmentId: id } }] }, { text: 'Claimed success.' },
+    (request) => sseResponse({ functionCalls: [{ name: 'match_survey_photos', args: { matches: [
+      { attachmentId: id, questionId: modelPhotoQuestions(request.message)[0].id, basis: 'text', quote: photoField.label },
+    ] } }] }), { text: 'Claimed success.' },
   ]);
   const readNames: string[] = [];
   t.mock.method(chrome.tabs, 'sendMessage', async (_tabId: number, msg: SentMessage['message']) => {
@@ -686,7 +688,7 @@ test('Survey123 rejects model-supplied paths and overwrite tokens, and consequen
     tab.setImagePurpose(id, 'submit');
     tab.setUserPrompt(prompt);
     await tab.handleSendPrompt();
-    assert.match(readSession(1).messages.at(-1)?.text ?? '', /No image was sent/);
+    assert.match(readSession(1).messages.at(-1)?.text ?? '', /invalid photo matching plan/);
     tab.handleReuseImage(id);
     tab.setImagePurpose(id, 'submit');
     tab.setUserPrompt(prompt);
@@ -722,6 +724,70 @@ test('selecting an image in on-device mode reports the limitation without readin
   } finally {
     resetTabSessions();
     backend.restore();
+  }
+});
+
+test('a changed form or unconfirmed receipt stops the batch without retrying or losing per-photo outcomes', async (t) => {
+  const originalDeployments = process.env.WEBMCP_SURVEY123_DEPLOYMENTS;
+  const originalBitmap = Object.getOwnPropertyDescriptor(globalThis, 'createImageBitmap');
+  const origin = 'https://tab-1.example';
+  process.env.WEBMCP_SURVEY123_DEPLOYMENTS = origin;
+  const image = await makeImage();
+  Object.defineProperty(globalThis, 'createImageBitmap', { configurable: true, value: async () => ({
+    width: image.width, height: image.height, close() {},
+  }) });
+  try {
+    for (const outcome of ['changed', 'unconfirmed']) await t.test(outcome, async (t) => {
+      resetTabSessions();
+      const browser = installTestChrome();
+      const photos = ['first', 'second', 'third'].map((name) => ({
+        name: `${name}.png`, id: `att_${crypto.randomUUID()}`, kind: 'image' as const, use: 'submit' as const,
+        status: 'ready' as const, size: 80, localImage: {
+          original: new Blob([Buffer.from(image.data, 'base64')], { type: image.mediaType }),
+          width: image.width, height: image.height, mediaType: image.mediaType,
+        },
+      }));
+      const questions = photos.map(({ name }, i) => ({ ...photoField, label: name.split('.')[0], path: `/private/${i}` }));
+      const writes: string[] = [];
+      const backend = installBackend([(body) => sseResponse({ functionCalls: [{ name: 'match_survey_photos', args: {
+        matches: modelPhotoQuestions(body.message).map((q, i) => ({ attachmentId: photos[i].id,
+          questionId: q.id, basis: 'filename', quote: q.label })),
+      } }] }), { text: 'Do not display this model claim.' }]);
+      t.mock.method(chrome.tabs, 'sendMessage', async (_tabId: number, msg: SentMessage['message']) => {
+        if (msg.name === 'read_form') {
+          assert.deepEqual(msg.inputArgs, {});
+          return { questions, formSessionId: writes.length && outcome === 'changed' ? 'replacement' : 'initial' };
+        }
+        assert.equal(msg.name, 'apply_answers');
+        const args = msg.inputArgs as { answers: Array<{ path: string }> };
+        assert.equal(args.answers.length, 1);
+        writes.push(args.answers[0].path);
+        return outcome === 'changed' ? { status: 'completed', results: [{ path: args.answers[0].path, status: 'applied', validation: 'valid' }] }
+          : { ok: true };
+      });
+      try {
+        applyToolPermissionDecision('allowUntilClose', { origin, verifiedOrigin: origin, toolName: 'apply_answers', tabId: 1 });
+        tabSessions.update(1, { tools: surveyTools, attachments: photos, userPrompt: 'Fill the three photo fields.' });
+        await readSession(1).handleSendPrompt();
+        assert.deepEqual(writes, ['/private/0']);
+        assert.equal(backend.requests[0].attachments, undefined);
+        const report = readSession(1).messages.at(-1)?.text ?? '';
+        assert.match(report, outcome === 'changed' ? /first.png: The page confirmed.*[\s\S]*second.png: .*changed/ : /first.png: .*unconfirmed/);
+        assert.match(report, /third.png: .*not attempted/);
+        assert.ok(!report.includes('model claim'));
+        assert.match(JSON.stringify(backend.requests[1].toolResponses), outcome === 'changed' ? /filled.*not run.*not run/ : /unknown.*not run.*not run/);
+        assert.ok(!JSON.stringify(backend.requests).includes('/private/'));
+      } finally {
+        resetTabSessions();
+        backend.restore();
+        browser.restore();
+      }
+    });
+  } finally {
+    if (originalDeployments === undefined) delete process.env.WEBMCP_SURVEY123_DEPLOYMENTS;
+    else process.env.WEBMCP_SURVEY123_DEPLOYMENTS = originalDeployments;
+    if (originalBitmap) Object.defineProperty(globalThis, 'createImageBitmap', originalBitmap);
+    else Reflect.deleteProperty(globalThis, 'createImageBitmap');
   }
 });
 

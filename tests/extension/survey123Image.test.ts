@@ -5,11 +5,14 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { streamText } from 'ai';
+import { createGoogleGenerativeAI } from '@ai-sdk/google';
+import { appendTurnMessages, buildTools } from '../../server/tools.ts';
 import { isSurveyDeployment, parseSurveyDeployments } from '../../shared/survey123Deployments.ts';
 import { buildToolDecls } from '../../extension/sidepanel/services/toolEncoder.js';
 import {
-  namedPhotoQuestion, prepareSurveyPhoto, readSurveySnapshot, surveyPhotoConsent, surveyPhotoReceipt, surveyPhotoTool,
-  surveyToolPairs, writeSurveyPhoto,
+  matchSurveyPhotos, namedPhotoQuestion, prepareSurveyPhotos, readSurveySnapshot, surveyMatchingMessage, surveyMatchingTool, surveyPhotoConsent, surveyPhotoReceipt,
+  surveyToolPairs, writeSurveyPhoto, type SurveyPhotoBatch,
 } from '../../extension/sidepanel/services/survey123ImageAdapter.js';
 import { photoField, surveyInput, surveyTools, surveyValue } from '../survey123Fixtures.js';
 import { makeImage, paddedPng } from '../imageFixtures.js';
@@ -96,6 +99,78 @@ test('business receipts require positive per-question evidence and distinguish o
   assert.equal(surveyPhotoReceipt(result, row.path, 'session', { type: 'number' }), 'unknown');
 });
 
+test('only unresolved photos need a decision; a local choice cannot steal an already matched question', async () => {
+  const target = { documentId: 'doc', origin: 'https://survey.invalid', pathname: '/survey' };
+  const localImage = { original: new Blob(['local']), mediaType: 'image/png' as const, width: 1, height: 1 };
+  const batch: SurveyPhotoBatch = {
+    ...surveyToolPairs(surveyTools)[0], tabId: 1, target, top: target, formSessionId: 'session',
+    files: ['overview.png', 'plate.png', 'damage.png'].map((name) => ({
+      id: `att_${crypto.randomUUID()}`, name, size: 1, localImage, use: 'submit',
+    })),
+    questions: ['Overview', 'Plate', 'Damage'].map((label, i) => ({ label, id: `q${i}`, path: `/private/${i}` })),
+  };
+  const signal = new AbortController().signal;
+  const [a, b, c] = batch.files;
+  const clear = { attachmentId: a.id, questionId: 'q0', basis: 'filename', quote: 'overview' };
+  const other = { attachmentId: b.id, questionId: 'q1', basis: 'text', quote: 'plate' };
+  const last = { attachmentId: c.id, questionId: 'q1', basis: 'text', quote: 'plate' };
+  const request = { matches: [last, clear, other] };
+  const answers = await matchSurveyPhotos(batch, request, ['plate'], async ({ photos, questions }) => {
+    assert.deepEqual(photos.map((file) => file.id), [b.id, c.id], 'both claimants are ambiguous regardless of model order');
+    assert.deepEqual(questions.map((q) => q.label), ['Plate', 'Damage']);
+    return ['/private/2', null];
+  }, signal);
+  assert.deepEqual(answers?.map((row) => row.question?.label), ['Overview', 'Damage', undefined]);
+  for (const paths of [['/private/0', null], ['/private/1', '/private/1'], []]) {
+    await assert.rejects(matchSurveyPhotos(batch, request, ['plate'], async () => paths, signal), /different available question/);
+  }
+  assert.equal(await matchSurveyPhotos(batch, request, ['plate'], async () => null, signal), null);
+  for (const invalid of [[clear, other], [clear, other, other], [clear, other, { ...last, attachmentId: 'read-only-id' }],
+    [clear, other, { ...last, questionId: '/private/2' }], [clear, other, { ...last, overwriteToken: 'invented' }]]) {
+    await assert.rejects(matchSurveyPhotos(batch, { matches: invalid }, [], async () => assert.fail('invalid plan'), signal), /invalid photo matching plan/);
+  }
+  const unsupported = { matches: [clear, { ...other, basis: 'image', quote: '' }, { ...last, questionId: 'q2', quote: 'not in prompt' }] };
+  await matchSurveyPhotos(batch, unsupported, ['plate'], async ({ photos }) => {
+    assert.deepEqual(photos.map((file) => file.id), [b.id, c.id], 'withheld pixels and invented text do not support automatic matches');
+    return [null, null];
+  }, signal);
+});
+
+test('the provider SDK accepts a batch matching call using only scoped labels, selected IDs and allowed vision input', async () => {
+  const copy = await makeImage();
+  const target = { origin: 'https://survey.invalid', pathname: '/survey', documentId: 'local-document' };
+  const batch: SurveyPhotoBatch = {
+    ...surveyToolPairs(surveyTools)[0], tabId: 1, target, top: target, formSessionId: 'local-form-secret',
+    files: ['readable.png', 'L001.png'].map((name, i) => ({
+      id: `att_${crypto.randomUUID()}`, name, size: 40, use: i ? 'submit' : 'both',
+      localImage: { original: new Blob(['private original']), mediaType: copy.mediaType, width: copy.width, height: copy.height },
+    })),
+    questions: ['Overall photo', 'Asset L001'].map((label, i) => ({ id: `q${i}`, label, path: `/private/${i}` })),
+  };
+  const declared = surveyMatchingTool(batch);
+  const args = { matches: batch.files.map((file, i) => ({ attachmentId: file.id, questionId: batch.questions[i].id,
+    basis: i ? 'filename' : 'image', quote: i ? 'L001' : '' })) };
+  let wire = '';
+  const model = createGoogleGenerativeAI({ apiKey: 'fixture', fetch: async (_url, init) => {
+    wire = String(init?.body);
+    return new Response(`data: ${JSON.stringify({ candidates: [{ content: { role: 'model', parts: [
+      { functionCall: { name: declared.name, args } },
+    ] }, finishReason: 'STOP' }] })}\n\n`, { headers: { 'Content-Type': 'text/event-stream' } });
+  } })('gemini-3.6-flash');
+  const result = streamText({ model, tools: buildTools([declared]), maxRetries: 0, messages: appendTurnMessages([], {
+    message: surveyMatchingMessage('Fill the photo fields.', batch),
+    attachments: [{ ...copy, name: batch.files[0].name, attachmentId: batch.files[0].id }],
+    imageSubmission: { mode: 'both', files: batch.files.map(({ id, name }) => ({ id, name })) },
+  }) });
+  for await (const part of result.fullStream) assert.notEqual(part.type, 'error');
+  const calls = await result.toolCalls;
+  assert.equal(calls.length, 1);
+  assert.ok(!calls[0].invalid);
+  assert.deepEqual(calls[0].input, args);
+  assert.ok(wire.includes(copy.data) && wire.includes('Asset L001'));
+  for (const hidden of [batch.formSessionId, '/private/', 'private original', 'overwriteToken', 'apply_answers']) assert.ok(!wire.includes(hidden));
+});
+
 test('adapter verifies the receiving frame and same form, enforces original limits, and never follows a changed document', async () => {
   const topUrl = 'https://host.invalid/surveys/a';
   const frameUrl = 'https://embedded.invalid:8443/forms/a/photo';
@@ -135,8 +210,15 @@ test('adapter verifies the receiving frame and same form, enforces original limi
     return { width: 2048, height: 1, close() {} };
   } });
   const signal = new AbortController().signal;
-  const prepare = (files = [file], allow = deployments) => prepareSurveyPhoto(pairs, allow, 1, files,
-    photoField.label, signal, async () => { throw new Error('a unique label needs no question picker'); });
+  const prepare = async (files = [file], allow = deployments) => {
+    const batch = await prepareSurveyPhotos(pairs, allow, 1, files, photoField.label, signal);
+    if (!batch) return undefined;
+    const matches = await matchSurveyPhotos(batch, { matches: [{
+      attachmentId: file.id, questionId: batch.questions[0].id, basis: 'text', quote: photoField.label,
+    }] }, [photoField.label], async () => { throw new Error('a unique label needs no question picker'); }, signal);
+    assert.ok(matches?.[0].question);
+    return { ...batch, file: matches[0].file, ...matches[0].question };
+  };
   let dispatches = 0;
   const dispatch = () => { dispatches++; };
   try {
@@ -144,7 +226,7 @@ test('adapter verifies the receiving frame and same form, enforces original limi
       { ...file, localImage: { ...file.localImage!, original: new Blob([blob, 'X']) } },
       { ...file, localImage: { ...file.localImage!, width: 2049 } },
     ]) await assert.rejects(prepare([bad]), /1 MiB and 2048/);
-    await assert.rejects(prepare([file, file]), /one retained original/);
+    await assert.rejects(prepare([file, file]), /distinct original photos/);
     assert.equal(await prepare([file], [deployments[1]]), undefined, 'an unapproved embedder must not activate the adapter');
     for (const url of ['https://other.invalid/forms/a/photo', 'https://embedded.invalid/forms/a/photo',
       'https://embedded.invalid:8443/forms/ab']) {
@@ -155,7 +237,6 @@ test('adapter verifies the receiving frame and same form, enforces original limi
     assert.equal(messages.length, 0, 'no metadata or image call on an out-of-scope deployment');
     const plan = await prepare();
     assert.ok(plan);
-    assert.equal(surveyPhotoTool(plan).name, '_8_apply_answers');
     const consent = surveyPhotoConsent(plan);
     assert.equal(consent.origin, new URL(frameUrl).origin);
     assert.equal(consent.originals?.[0].size, blob.size);

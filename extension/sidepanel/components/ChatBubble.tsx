@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { useState } from 'react';
 import { TextInput, type TextInputProps } from './TextInput.js';
 import { Toolbar, type ToolbarProps } from './Toolbar.js';
 import { AttachedTab, type AttachedTabProps } from './AttachedTab.js';
@@ -29,6 +30,37 @@ export interface ChatBubbleProps {
   permissionProps?: AllowToolPermissionCardProps | null;
   /** Asks whether the agent may keep using tools, in the same place as a permission prompt. */
   checkpointProps?: ToolCheckpointCardProps | null;
+}
+
+function SurveyPhotoPicker({ origin, photos, questions, choose, cancel }: PendingSurveyQuestion) {
+  const [choices, setChoices] = useState<Record<string, string>>({});
+  return (
+    <section className="tool-permission-card" aria-label="Match survey photos">
+      <h3 className="tool-permission-card__title">Match the remaining photos</h3>
+      <p className="tool-permission-card__subtitle">Choose a question on {origin} for each photo shown, or skip it. No original has been sent.</p>
+      {photos.map((file) => (
+        <label key={file.id} className="survey-photo-choice">
+          {file.preview?.url.startsWith('blob:') && <img src={file.preview.url} alt="" width={48} height={48} />}
+          <span>Photo {file.number}: {file.name}</span>
+          <select aria-label={`Question for photo ${file.number}: ${file.name}`} value={choices[file.id] ?? ''}
+            onChange={(event) => setChoices({ ...choices, [file.id]: event.currentTarget.value })}>
+            <option value="" disabled>Choose a question</option>
+            {questions.map((q) => <option key={q.path} value={q.path}
+              disabled={photos.some((other) => other.id !== file.id && choices[other.id] === q.path)}>
+              {q.label} ({q.path})
+            </option>)}
+            <option value="skip">Skip this photo</option>
+          </select>
+        </label>
+      ))}
+      <div className="tool-permission-card__actions">
+        <button type="button" className="tool-permission-card__btn" onClick={cancel}>Cancel</button>
+        <button type="button" className="tool-permission-card__btn tool-permission-card__btn--allow"
+          disabled={photos.some((file) => !choices[file.id])}
+          onClick={() => choose(photos.map((file) => choices[file.id] === 'skip' ? null : choices[file.id]))}>Use these matches</button>
+      </div>
+    </section>
+  );
 }
 
 /**
@@ -63,15 +95,7 @@ export function ChatBubble({
       ) : checkpointProps ? (
         <ToolCheckpointCard {...checkpointProps} />
       ) : surveyQuestion ? (
-        <section className="tool-permission-card" aria-label="Choose a survey photo question">
-          <h3 className="tool-permission-card__title">Choose the photo question</h3>
-          <p className="tool-permission-card__subtitle">The photo is still selected. Choose a field on {surveyQuestion.origin}. No image has been sent.</p>
-          {surveyQuestion.questions.map(({ label, path }) => (
-            <button key={path} type="button" className="tool-permission-card__btn tool-permission-card__btn--question"
-              onClick={() => surveyQuestion.choose(path)}>{label} ({path})</button>
-          ))}
-          <button type="button" className="tool-permission-card__btn" onClick={surveyQuestion.cancel}>Cancel</button>
-        </section>
+        <SurveyPhotoPicker key={surveyQuestion.photos.map((file) => file.id).join(':')} {...surveyQuestion} />
       ) : (
         <div
           className="chat-bubble__input-field"

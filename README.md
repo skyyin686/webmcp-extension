@@ -170,7 +170,7 @@ click to inspect the prepared version at a larger size. Selection, pasting and
 previewing are local: nothing is uploaded until you send. Text and images may
 be mixed in one message, and a message may contain only an image.
 
-- Up to **3 attachments per message**, including both text and images.
+- Each message accepts **10 attachments total**, including at most **3 text files**. All 10 attachments can be photos.
 - **Text:** UTF-8 `.txt`, `.md`, `.csv` and `.json`, up to **64 KiB per file**
   and **128 KiB of text files per message**. Empty, binary and invalid UTF-8 files
   are rejected.
@@ -255,7 +255,7 @@ After an original-file call the model receives a status, not the raw website res
 This extension recognizes the custom JSON Schema keyword `x-webmcp-attachment` with value `image`.
 Place it on a named object property that accepts an original image. Nested named properties are supported.
 For an ordered list, mark the object under `items` in an array property.
-An upload call must include all originals selected for that submission, at most three, without duplicates.
+An upload call must include all originals selected for that submission, at most ten, without duplicates. A page tool can set a lower limit.
 Field names such as `image` or `data` alone grant no access to files.
 Do not hide the marker behind a `$ref` or a schema alternative.
 
@@ -278,7 +278,7 @@ const inputSchema = {
   properties: {
     amount: { type: 'number' },
     evidence: originalImage,
-    // For a list instead: evidence: { type: 'array', items: originalImage, maxItems: 3 }
+    // For a list instead: evidence: { type: 'array', items: originalImage, maxItems: 10 }
   },
   required: ['evidence'],
 };
@@ -291,7 +291,8 @@ Tools without this declaration can still receive extracted text. They cannot rec
 
 #### Fill a Survey123 photo question
 
-Survey123 has a different file contract. The extension can fill one ordinary Image question with one original photo through `apply_answers`.
+In one message, select up to ten originals for different Survey123 Image questions.
+The extension calls `apply_answers` separately for each photo. Each call writes one original to one question.
 This action does not submit the survey, add a repeat record, or request permission to overwrite an answer.
 
 To opt in a deployment, set `WEBMCP_SURVEY123_DEPLOYMENTS` in `.env`, run `npm run build`, and reload the extension.
@@ -301,18 +302,25 @@ The default list is empty. Do not list a shared origin if you cannot trust all a
 Query strings, fragments and wildcards are not deployment boundaries. For embedded forms, both the top page and the tool frame must match the list.
 The list does not affect ordinary WebMCP tools or tools that explicitly declare `x-webmcp-attachment`.
 
-Select the photo and choose **Send original to website tool**. Name the destination, for example, `把这张图片填写到“路灯整体照片”这一题中`.
+For each original, choose **Send original to website tool** or **Both: read and send original**.
+Describe the task. You can also name a destination, for example, `把这张图片填写到“路灯整体照片”这一题中`.
 The extension looks for `read_form` and the six-field image variant of `apply_answers` in the same document.
-It calls `read_form({})` without any file data. It matches the actual question label or path, not a guessed field name.
-If several labels match, choose the question by its path. You do not need to select the file again.
-The model gets only the attachment reference and a single tool declaration, not the form snapshot or photo bytes.
+It calls `read_form({})` without file data. The model gets eligible question labels and temporary IDs, not form answers, paths or the form session ID.
+The model matches originals using your instructions and filenames. For photos marked **Both**, it can also use the prepared copy.
+Photos marked **Read with the model** can provide context but cannot fill a question.
+
+Clear, distinct matches follow the normal tool permission rules. File order does not determine question order.
+If a match is unclear or two photos match the same question, the panel shows the unresolved photos together.
+Choose a different question for each, skip a photo, or cancel before any write.
 
 Review the target site, question and local preview. The normal permission rules, including panel grants, still apply.
 The receiver accepts only static PNG, JPEG and WebP originals up to 1 MiB and 2048 pixels per edge.
 The extension never substitutes a smaller preview. It checks the current form session again before dispatch.
 The page decides at write time whether the field is still empty.
 An occupied or busy field is not overwritten. Only an explicit `completed`/`applied`/`valid` receipt for the target path confirms filling.
-If the outcome is unknown, inspect the field before retrying. No automatic retry or survey submission follows a photo write.
+The panel reports each photo separately. A refusal or occupied field does not redirect the photo to another question.
+If the form changes or the page does not confirm an outcome, the extension stops and lists any remaining writes as not attempted.
+Inspect the field before retrying. The extension never retries a photo write automatically.
 
 #### Enable a vision-capable server model
 

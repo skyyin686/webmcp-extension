@@ -263,11 +263,19 @@ export async function closeSidePanelForTest(sidebar: Page): Promise<chrome.sideP
   });
 }
 
-export async function addImage(sidebar: Page, file: { name: string; mediaType: string; data: string }, paste = false): Promise<void> {
-  await sidebar.evaluate((file, paste) => {
-    const bytes = Uint8Array.from(atob(file.data), (character) => character.charCodeAt(0));
+type TestImage = { name: string; mediaType: string; data: string };
+
+export function addImage(sidebar: Page, file: TestImage, paste = false): Promise<void> {
+  return addImages(sidebar, [file], paste);
+}
+
+export async function addImages(sidebar: Page, files: TestImage[], paste = false): Promise<void> {
+  await sidebar.evaluate((files, paste) => {
     const transfer = new DataTransfer();
-    transfer.items.add(new File([bytes], file.name, { type: file.mediaType }));
+    for (const file of files) {
+      const bytes = Uint8Array.from(atob(file.data), (character) => character.charCodeAt(0));
+      transfer.items.add(new File([bytes], file.name, { type: file.mediaType }));
+    }
     if (paste) {
       const composer = document.querySelector<HTMLInputElement>('input.text-input__field');
       if (!composer) throw new Error('Missing composer.');
@@ -278,7 +286,7 @@ export async function addImage(sidebar: Page, file: { name: string; mediaType: s
       input.files = transfer.files;
       input.dispatchEvent(new Event('change', { bubbles: true }));
     }
-  }, file, paste);
+  }, files, paste);
 }
 
 export async function chooseImageUse(sidebar: Page, use: 'read' | 'submit' | 'both', index = 0): Promise<void> {

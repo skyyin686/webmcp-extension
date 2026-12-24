@@ -83,7 +83,7 @@ export function bindOriginalImages(
     const value = parent[key];
     const ids = multiple ? value : [value];
     if (!Array.isArray(ids) || !ids.length || ids.length > MAX_ATTACHMENTS) {
-      throw new UserFacingError('The image field requires one to three selected attachment IDs.');
+      throw new UserFacingError(`The image field requires 1 to ${MAX_ATTACHMENTS} selected attachment IDs.`);
     }
     let previousIndex = -1;
     for (const [index, id] of ids.entries()) {

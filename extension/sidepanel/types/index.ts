@@ -120,8 +120,9 @@ export interface SurveyPhotoQuestion {
 
 export interface PendingSurveyQuestion {
   origin: string;
+  photos: Array<Pick<AttachmentSummary, 'id' | 'name' | 'preview'> & { number: number }>;
   questions: SurveyPhotoQuestion[];
-  choose: (path: string) => void;
+  choose: (paths: Array<string | null>) => void;
   cancel: () => void;
 }
 

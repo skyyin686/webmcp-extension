@@ -4,6 +4,19 @@
  */
 
 import type { WebMCPTool } from '../extension/sidepanel/types/index.js';
+import assert from 'node:assert/strict';
+
+/** Read only the same public candidate data the fixture model sees. */
+export function modelPhotoQuestions(message?: string): Array<{ id: string; label: string }> {
+  const questions = JSON.parse(message?.split('\n').at(-1) ?? 'null');
+  assert.ok(Array.isArray(questions) && questions.length);
+  for (const q of questions) {
+    assert.deepEqual(Object.keys(q).sort(), ['id', 'label']);
+    assert.equal(typeof q.id, 'string');
+    assert.equal(typeof q.label, 'string');
+  }
+  return questions;
+}
 
 export const surveyValue = {
   type: 'object', additionalProperties: false,

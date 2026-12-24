@@ -13,6 +13,7 @@ import {
   inspectImage,
   validateAttachments,
   validateAttachmentSelection,
+  validateImageSubmission,
   validateTextAttachments,
 } from '../../shared/attachments.ts';
 
@@ -68,7 +69,26 @@ test('spoofed, malformed and animated images are rejected rather than reduced to
   webp.writeUInt32LE(10, 16);
   webp[20] = 2;
   assert.throws(() => inspectImage(webp), /Animated images/);
-  assert.throws(() => validateAttachments([image, image, image, image]), /at most 3/);
+});
+
+test('ten photos fit in a message, but an eleventh photo or a fourth text file does not', async () => {
+  const image = await makeImage();
+  const photos = Array.from({ length: 10 }, (_, i) => ({ ...image, name: `photo-${i}.png` }));
+  const text = { name: 'notes.txt', mediaType: 'text/plain', text: 'notes' };
+  const references = photos.map(({ name }) => ({ id: `att_${crypto.randomUUID()}`, name }));
+  for (const batch of [photos, [...photos.slice(0, 7), text, text, text]]) {
+    validateAttachmentSelection(batch.map(({ name }) => ({ name, size: 5 })));
+    assert.deepEqual(validateAttachments(batch), batch);
+  }
+  for (const [batch, error] of [
+    [[...photos, image], /at most 10/],
+    [[...photos.slice(0, 6), text, text, text, text], /at most 3 text files/],
+  ] as const) {
+    assert.throws(() => validateAttachmentSelection(batch.map(({ name }) => ({ name, size: 5 }))), error);
+    assert.throws(() => validateAttachments(batch), error);
+  }
+  assert.deepEqual(validateImageSubmission({ mode: 'submit', files: references })?.files, references);
+  assert.throws(() => validateImageSubmission({ mode: 'submit', files: [...references, { id: `att_${crypto.randomUUID()}`, name: 'extra.png' }] }), /1 to 10/);
 });
 
 test('rejects unsupported, empty, binary and invalid UTF-8 files instead of replacing their content', async () => {

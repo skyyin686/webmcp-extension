@@ -7,13 +7,16 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import sharp from 'sharp';
 import { createSmokeSession, smokeSkipReason } from './chromeHarness.js';
-import { addImage, chooseImageUse, clickOrThrow, readPermissionCard, SELECTORS, SIDEBAR_POLLING, submitPromptInSidebar, waitForAttachedTabTools } from './sidePanelHelpers.js';
-import { lookupSchema, photoField, surveyInput } from '../survey123Fixtures.js';
+import { addImage, addImages, chooseImageUse, clickOrThrow, readPermissionCard, SELECTORS, SIDEBAR_POLLING, submitPromptInSidebar, waitForAttachedTabTools } from './sidePanelHelpers.js';
+import { lookupSchema, modelPhotoQuestions, photoField, surveyInput } from '../survey123Fixtures.js';
+import { makeImage, withPngChunk } from '../imageFixtures.js';
+import { validateAttachments } from '../../shared/attachments.ts';
 
 interface SurveyFixture {
   session: string;
   duplicate: boolean;
   unknown: boolean;
+  extraQuestions: Array<typeof photoField>;
   reads: object[];
   writes: object[];
   photos: Record<string, string>;
@@ -24,9 +27,9 @@ declare global {
   interface Window { __surveyFixture: SurveyFixture }
 }
 
-test('Smoke - fill one pinned Survey123 Image field, never overwrite or submit, and show only verified results', {
+test('Smoke - pair photos with pinned Survey123 fields, never overwrite or submit, and show only verified results', {
   skip: smokeSkipReason(), timeout: 90_000,
-}, async () => {
+}, async (t) => {
   // Every request on this page is intercepted locally. No real survey or model endpoint is contacted.
   const origin = 'https://survey-fixture.invalid:8443';
   const url = `${origin}/forms/test`;
@@ -41,7 +44,9 @@ test('Smoke - fill one pinned Survey123 Image field, never overwrite or submit, 
   const enqueue = (extra = false) => server.enqueueReplies((body) => ({
     text: modelClaim,
     functionCalls: [
-      { name: '_0_apply_answers', args: { attachmentId: body.imageSubmission?.files[0].id } },
+      { name: 'match_survey_photos', args: { matches: [{
+        attachmentId: body.imageSubmission?.files[0].id, questionId: modelPhotoQuestions(body.message)[0].id, basis: 'text', quote: label,
+      }] } },
       ...(extra ? [{ name: '_0_submit_form', args: {} }] : []),
     ],
   }), { text: modelClaim });
@@ -56,7 +61,7 @@ test('Smoke - fill one pinned Survey123 Image field, never overwrite or submit, 
       const model = document.modelContext;
       if (!model) throw new Error('WebMCP unavailable.');
       const state: SurveyFixture = {
-        session: 'local-session-A', duplicate: false, unknown: false, reads: [], writes: [], photos: {}, submissions: 0,
+        session: 'local-session-A', duplicate: false, unknown: false, extraQuestions: [], reads: [], writes: [], photos: {}, submissions: 0,
       };
       window.__surveyFixture = state;
       await model.registerTool({ name: 'read_form', description: 'Read the current form.', inputSchema: lookupSchema,
@@ -64,7 +69,7 @@ test('Smoke - fill one pinned Survey123 Image field, never overwrite or submit, 
           state.reads.push(args);
           return { formSessionId: state.session, privateNote: 'fixture-read-private-marker', questions: [
             { kind: 'page', questions: [{ kind: 'group', questions: [
-              question, ...(state.duplicate ? [{ ...question, path: alternatePath }] : []),
+              question, ...(state.duplicate ? [{ ...question, path: alternatePath }] : []), ...state.extraQuestions,
             ] }] },
             { kind: 'repeat', instances: [{ questions: [{ ...question, path: '/fixture/repeat/photo' }] }] },
           ] };
@@ -111,7 +116,7 @@ test('Smoke - fill one pinned Survey123 Image field, never overwrite or submit, 
     const request = server.chatRequests[0];
     assert.equal(request.attachments, undefined);
     assert.equal(request.imageSubmission?.mode, 'submit');
-    assert.deepEqual(request.tools?.map((tool) => tool.name), ['_0_apply_answers']);
+    assert.deepEqual(request.tools?.map((tool) => tool.name), ['match_survey_photos']);
     await clickOrThrow(sidebar, SELECTORS.permissionAllow);
     await finished('The page confirmed that');
     assert.deepEqual(await page.evaluate(() => window.__surveyFixture.reads), [{}, {}]);
@@ -149,10 +154,11 @@ test('Smoke - fill one pinned Survey123 Image field, never overwrite or submit, 
     enqueue();
     const beforeChoice = server.chatRequests.length;
     await sendPhoto(true);
-    const picker = '[aria-label="Choose a survey photo question"]';
+    const picker = '[aria-label="Match survey photos"]';
     await sidebar.waitForSelector(picker);
-    assert.equal(server.chatRequests.length, beforeChoice);
-    await clickOrThrow(sidebar, `${picker} button`, `${label} (${alternatePath})`);
+    assert.equal(server.chatRequests.length, beforeChoice + 1, 'only the local matching tool was requested');
+    await sidebar.select(`${picker} select`, alternatePath);
+    await clickOrThrow(sidebar, `${picker} button`, 'Use these matches');
     await finished('its outcome is unconfirmed');
     assert.equal(await page.evaluate(() => window.__surveyFixture.writes.length), 3);
     assert.ok(JSON.stringify(await page.evaluate(() => window.__surveyFixture.writes.at(-1))).includes(alternatePath));
@@ -160,7 +166,7 @@ test('Smoke - fill one pinned Survey123 Image field, never overwrite or submit, 
     enqueue(true);
     await page.evaluate(() => { window.__surveyFixture.duplicate = false; });
     await sendPhoto(true);
-    await finished('did not request exactly one write');
+    await finished('did not return exactly one photo matching plan');
     assert.equal(await page.evaluate(() => window.__surveyFixture.writes.length), 3);
     assert.equal(await page.evaluate(() => window.__surveyFixture.submissions), 0);
     assert.ok((await page.evaluate(() => window.__surveyFixture.reads)).every((args) => Object.keys(args).length === 0));
@@ -170,6 +176,87 @@ test('Smoke - fill one pinned Survey123 Image field, never overwrite or submit, 
       assert.ok(!modelRequests.includes(privateData), 'no raw form information, receipt or image data in the model request');
     }
     assert.equal(server.pendingReplyCount(), 0);
+
+    await t.test('ten photos selected together write one original at a time; an eleventh does not enter the draft', async () => {
+      const extraLabels = Array.from({ length: 7 }, (_, i) => `pole-${i + 1}`);
+      const fields = [
+        { ...photoField, label: 'Asset L001', path: '/fixture/asset_plate' },
+        { ...photoField, label },
+        { ...photoField, label: 'Broken lamp cover', path: '/fixture/lamp_damage' },
+        ...extraLabels.map((label) => ({ ...photoField, label, path: `/fixture/${label}` })),
+      ];
+      await page.evaluate((fields) => {
+        window.__surveyFixture.unknown = false;
+        window.__surveyFixture.extraQuestions = fields;
+      }, fields.filter((q) => q.path !== photoField.path));
+      const names = ['asset-L001.png', 'overview.png', 'close-up.png', ...extraLabels.map((label) => `${label}.png`)];
+      const files = await Promise.all(names.map(async (name, i) => ({
+        ...withPngChunk(await makeImage('png', 7 + i, 9), 'tEXt', new TextEncoder().encode(`Title\0private-${i}`)), name,
+      })));
+      const before = await page.evaluate(() => window.__surveyFixture.writes.length);
+      const beforeRequests = server.chatRequests.length;
+      await addImages(sidebar, files);
+      await sidebar.waitForFunction(() => document.querySelectorAll('.chat-bubble .attachment[data-status="ready"]').length === 10, SIDEBAR_POLLING);
+      await addImage(sidebar, { ...files[0], name: 'extra.png' });
+      await sidebar.waitForFunction(() => document.querySelector('.chat-bubble .attachment__error')?.textContent?.includes('at most 10'), SIDEBAR_POLLING);
+      assert.equal(server.chatRequests.length, beforeRequests);
+      for (const i of files.keys()) await chooseImageUse(sidebar, i === 2 ? 'both' : 'submit', i);
+      server.enqueueReplies((body) => {
+        const originals = body.imageSubmission!.files;
+        const candidates = modelPhotoQuestions(body.message);
+        const matches = fields.map((field, i) => ({
+          attachmentId: originals[i].id, questionId: candidates.find((q) => q.label === field.label)!.id,
+          basis: i === 1 ? 'text' : i === 2 ? 'image' : 'filename', quote: ['L001', 'overview.png', ''][i] ?? field.label,
+        })).reverse();
+        return { functionCalls: [{ name: 'match_survey_photos', args: { matches } }] };
+      }, { text: modelClaim });
+      await submitPromptInSidebar(sidebar, `Fill the ten questions. Put overview.png in ${label}.`);
+      await finished('pole-7.png: The page confirmed that');
+      const [planning, result] = server.chatRequests.slice(beforeRequests);
+      assert.deepEqual(planning.tools?.map((tool) => tool.name), ['match_survey_photos']);
+      const previews = validateAttachments(planning.attachments);
+      assert.equal(previews.length, 1);
+      const [copy] = previews;
+      assert.ok(copy.kind === 'image' && copy.name === files[2].name && copy.attachmentId === planning.imageSubmission!.files[2].id);
+      const paths = fields.map((field) => field.path);
+      const writes = await page.evaluate((n) => window.__surveyFixture.writes.slice(n), before);
+      assert.deepEqual(writes, files.map((f, i) => ({
+        formSessionId: 'local-session-B', answers: [{ path: paths[i], value: f }],
+      })));
+      assert.equal(await page.evaluate((p) => window.__surveyFixture.photos[p], photoField.path), 'existing-private-photo');
+      const statuses = JSON.stringify(result.toolResponses);
+      assert.match(statuses, /filled.*occupied.*filled/);
+      for (const data of [...files.map((f) => f.data), ...paths, 'local-session-B', 'fixture-read-private-marker', 'existing-private-photo']) {
+        assert.ok(!JSON.stringify([planning, result]).includes(data), 'originals and private form data stay out of the model requests');
+      }
+
+      // A panel grant does not resolve an ambiguous proposal or turn a read-only attachment into an original.
+      for (const [i, f] of files.slice(0, 3).entries()) {
+        await clickOrThrow(sidebar, `button[aria-label="Use ${f.name} again"]`);
+        await chooseImageUse(sidebar, i === 2 ? 'read' : 'submit', i);
+      }
+      server.enqueueReplies((body) => {
+        const originals = body.imageSubmission!.files;
+        assert.deepEqual(originals.map((f) => f.name), files.slice(0, 2).map((f) => f.name));
+        const [input] = validateAttachments(body.attachments);
+        assert.ok(input.kind === 'image' && input.name === files[2].name && !originals.some((f) => f.id === input.attachmentId));
+        const q = modelPhotoQuestions(body.message)[0].id;
+        return { functionCalls: [{ name: 'match_survey_photos', args: { matches: originals.map((f) => ({
+          attachmentId: f.id, questionId: q, basis: 'text', quote: 'overview',
+        })) } }] };
+      }, { text: modelClaim });
+      await submitPromptInSidebar(sidebar, 'Fill the overview and photo questions.');
+      await sidebar.waitForSelector(picker);
+      assert.equal(await sidebar.$$eval(`${picker} select`, (items) => items.length), 2);
+      assert.equal(await page.evaluate(() => window.__surveyFixture.writes.length), before + files.length);
+      await sidebar.select(`${picker} select[aria-label="Question for photo 1: ${files[0].name}"]`, fields[0].path);
+      await sidebar.select(`${picker} select[aria-label="Question for photo 2: ${files[1].name}"]`, 'skip');
+      await clickOrThrow(sidebar, `${picker} button`, 'Use these matches');
+      await finished('overview.png: skipped.');
+      assert.equal(await page.evaluate(() => window.__surveyFixture.writes.length), before + files.length + 1);
+      assert.equal(await page.evaluate(() => window.__surveyFixture.submissions), 0);
+      assert.equal(server.pendingReplyCount(), 0);
+    });
   } finally {
     await session.close();
   }

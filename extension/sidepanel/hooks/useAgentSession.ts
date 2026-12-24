@@ -14,8 +14,9 @@ import {
 import { formatErrorMessage } from '../services/backendBridge.js';
 import { readAttachment, visionAttachment } from '../services/attachments.js';
 import {
-  namedPhotoQuestion, prepareSurveyPhoto, surveyPhotoConsent, surveyPhotoTool, surveyReceiptText, surveyToolPairs,
-  verifySurveyDocument, writeSurveyPhoto,
+  matchSurveyPhotos, namedPhotoQuestion, prepareSurveyPhotos, surveyMatchingMessage, surveyMatchingTool,
+  surveyPhotoConsent, surveyReceiptText, surveyToolPairs,
+  verifySurveyDocument, writeSurveyPhoto, type SurveyPhotoPlan, type SurveyReceipt,
 } from '../services/survey123ImageAdapter.js';
 import { parseSurveyDeployments } from '../../../shared/survey123Deployments.ts';
 import { bindOriginalImages, consentOriginals, describeImageArguments, imageToolContract, materializeOriginalImages } from '../services/imageToolArguments.js';
@@ -232,6 +233,25 @@ function decideTool(query: ToolPermissionQuery, tool: WebMCPTool, signal: AbortS
     toolName: tool.name, toolDescription: tool.description, origin: query.origin || undefined,
     consequential: tool.consequentialHint === true, attachmentConsent: details,
     canAllowAlways: isGrantEligible(query), canAllowUntilClose: isPanelGrantEligible(query),
+  });
+}
+
+async function requestSurveyWrite(
+  plan: SurveyPhotoPlan, sensitiveActionAlerts: boolean, signal: AbortSignal, beforeDispatch: () => void,
+): Promise<SurveyReceipt | 'denied'> {
+  await verifySurveyDocument(plan, signal);
+  const query: ToolPermissionQuery = {
+    origin: plan.target.origin, verifiedOrigin: plan.target.origin, toolFrameId: plan.frameId,
+    tabId: plan.tabId, toolName: plan.writer.name, attachmentChat: true, sensitiveActionAlerts,
+    readOnlyHint: plan.writer.readOnlyHint, consequentialHint: plan.writer.consequentialHint,
+    inputArgs: { attachmentId: plan.file.id, path: plan.path },
+  };
+  const decision = await decideTool(query, plan.writer, signal, surveyPhotoConsent(plan));
+  signal.throwIfAborted();
+  if (decision === 'deny') return 'denied';
+  return writeSurveyPhoto(plan, signal, () => {
+    if (decision) applyToolPermissionDecision(decision, query);
+    beforeDispatch();
   });
 }
 
@@ -524,8 +544,8 @@ export function useAgentSession(
       return;
     }
     const hasMarkedTool = !!submission && buildToolDecls(state.tools, submission.files, true).length > 0;
-    const surveyPairs = submission?.mode === 'submit' ? surveyToolPairs(state.tools) : [];
-    const requestedQuestion = surveyPairs.length ? namedPhotoQuestion(textToSend) : undefined;
+    const surveyPairs = submission ? surveyToolPairs(state.tools) : [];
+    const requestedQuestion = surveyPairs.length && submitFiles.length === 1 ? namedPhotoQuestion(textToSend) : undefined;
     if (submission && !hasMarkedTool && !surveyPairs.length) {
       tabSessions.update(tabId, { attachmentError: 'No tool on this page declares an original image field. No image was sent.' });
       return;
@@ -803,14 +823,8 @@ export function useAgentSession(
     };
 
     try {
-      const survey = surveyPairs.length && deployments.length ? await prepareSurveyPhoto(
-        surveyPairs, deployments, tabId, submitFiles, requestedQuestion, signal,
-        (origin, questions) => waitForAnswer<string | null>(signal, null,
-          (settle) => tabSessions.update(tabId, { pendingSurveyQuestion: {
-            origin, questions, choose: (path) => settle(questions.some((q) => q.path === path) ? path : null)(), cancel: settle(null),
-          } }),
-          () => tabSessions.update(tabId, { pendingSurveyQuestion: null })),
-      ) : undefined;
+      const survey = surveyPairs.length && deployments.length
+        ? await prepareSurveyPhotos(surveyPairs, deployments, tabId, submitFiles, requestedQuestion, signal) : undefined;
       if (submission && !survey && !hasMarkedTool) {
         throw new UserFacingError('Survey123 photo filling is not enabled for this deployment. No image was sent.');
       }
@@ -818,16 +832,16 @@ export function useAgentSession(
       if (submission?.mode !== 'submit') {
         for (const file of state.attachments) {
           if (file.status !== 'ready') continue;
-          if (visionFiles.includes(file)) attachments.push(await visionAttachment(file));
+          if (visionFiles.includes(file)) attachments.push({ ...await visionAttachment(file), ...(survey && { attachmentId: file.id }) });
           else if (file.kind !== 'image' && file.attachment) attachments.push(file.attachment);
         }
       }
       if (signal.aborted) return;
-      const surveyTool = survey && surveyPhotoTool(survey);
+      const surveyTool = survey && surveyMatchingTool(survey);
       const toolDecls = surveyTool ? [surveyTool] : declareTools();
       let currentResult: ChatTurnResponse = await sendChatTurn(
         {
-          message: textToSend,
+          message: survey ? surveyMatchingMessage(textToSend, survey) : textToSend,
           ...(attachments.length > 0 && { attachments }),
           ...(submission && { imageSubmission: submission }),
           ...(attachmentChat && { attachmentChat: true }),
@@ -848,58 +862,83 @@ export function useAgentSession(
       internals.hasModelHistory = true;
 
       if (survey && surveyTool) {
-        // One metadata-only model turn can request one pinned write. No general tool loop or automatic retry.
+        // The planning call stays local. Only separately approved, single-answer writes reach the page.
         const calls = currentResult.functionCalls ?? [];
         const [call] = calls;
-        let text = 'No image was sent. The model did not request exactly one write with the selected attachment ID.';
-        let safeStatus = 'Not run. No image was sent.';
-        let filled = false;
-        if (calls.length === 1 && call.name === surveyTool.name && call.args && !Array.isArray(call.args) &&
-            Object.keys(call.args).length === 1 && Object.hasOwn(call.args, 'attachmentId') && call.args.attachmentId === survey.file.id) {
-          const query: ToolPermissionQuery = {
-            origin: survey.target.origin, verifiedOrigin: survey.target.origin, toolFrameId: survey.frameId,
-            tabId, toolName: survey.writer.name, attachmentChat: true, sensitiveActionAlerts: sensitiveActionAlertsRef.current,
-            readOnlyHint: survey.writer.readOnlyHint, consequentialHint: survey.writer.consequentialHint, inputArgs: call.args,
-          };
-          const entry = logActivity(survey.writer.name);
+        let report = 'The model did not return exactly one photo matching plan. No image was sent.';
+        const outcomes: Array<{ attachmentId: string; questionId?: string; status: SurveyReceipt | 'denied' | 'skipped' | 'not run' }> =
+          survey.files.map(({ id }) => ({ attachmentId: id, status: 'not run' }));
+        if (calls.length === 1 && call.name === surveyTool.name) {
           try {
-            await verifySurveyDocument(survey, signal);
+            const userText = [textToSend, ...attachments.flatMap((f) => f.kind === 'image' ? [] : [f.text])];
+            const matches = await matchSurveyPhotos(survey, call.args, userText, (issue) =>
+              waitForAnswer<Array<string | null> | null>(signal, null, (settle) => tabSessions.update(tabId, {
+                pendingSurveyQuestion: { ...issue, choose: (paths) => settle(paths)(), cancel: settle(null) },
+              }), () => tabSessions.update(tabId, { pendingSurveyQuestion: null })), signal);
             if (signal.aborted) return;
-            const decision = await decideTool(query, survey.writer, signal, surveyPhotoConsent(survey));
-            if (signal.aborted) return;
-            if (decision === 'deny') {
-              text = 'Permission denied. No photo was sent and the survey was not submitted.';
+            if (!matches) {
+              report = 'Photo matching canceled. No original was sent.';
             } else {
-              const receipt = await writeSurveyPhoto(survey, signal, () => {
-                if (decision) applyToolPermissionDecision(decision, query);
-                attemptedCalls++;
-                // Stop after dispatch must not suggest that it is safe to repeat the write.
-                showStreamingText(surveyReceiptText(survey, 'unknown'));
+              const lines = matches.map(({ file, question }, index) => {
+                if (question) {
+                  outcomes[index].questionId = question.id;
+                  return `${file.name}: "${question.label}" (${question.path}) was not attempted.`;
+                }
+                outcomes[index].status = 'skipped';
+                return `${file.name}: skipped. No photo was sent.`;
               });
-              if (signal.aborted) return;
-              filled = receipt === 'filled';
-              text = surveyReceiptText(survey, receipt);
-              safeStatus = `Photo field outcome: ${receipt}. No survey submission. Do not retry.`;
+              const progress = () => { report = `${lines.join('\n\n')}\n\nThe survey was not submitted.`; showStreamingText(report); };
+              progress();
+              for (const [index, { file, question }] of matches.entries()) {
+                if (signal.aborted) return;
+                if (!question) continue;
+                const plan = { ...survey, ...question, file };
+                const entry = logActivity(plan.writer.name);
+                let dispatched = false;
+                try {
+                  const receipt = await requestSurveyWrite(plan, sensitiveActionAlertsRef.current, signal, () => {
+                    attemptedCalls++;
+                    dispatched = true;
+                    lines[index] = `${file.name}: ${surveyReceiptText(plan, 'unknown')}`;
+                    progress();
+                  });
+                  if (signal.aborted) return;
+                  outcomes[index].status = receipt;
+                  lines[index] = receipt === 'denied'
+                    ? `${file.name}: "${plan.label}" (${plan.path}): Permission denied. No photo was sent.`
+                    : `${file.name}: ${surveyReceiptText(plan, receipt)}`;
+                  if (receipt === 'unknown') break;
+                } catch (error) {
+                  if (signal.aborted) return;
+                  outcomes[index].status = dispatched ? 'unknown' : 'not run';
+                  const reason = error instanceof UserFacingError || error instanceof AttachmentValidationError ? error.message
+                    : 'The target or original could not be verified. No photo was sent.';
+                  lines[index] = dispatched ? `${file.name}: ${surveyReceiptText(plan, 'unknown')}`
+                    : `${file.name}: "${plan.label}" (${plan.path}): ${reason}`;
+                  break;
+                } finally {
+                  if (!signal.aborted) { completeActivity(entry); progress(); }
+                }
+              }
             }
           } catch (error) {
             if (signal.aborted) return;
-            const notSent = error instanceof UserFacingError || error instanceof AttachmentValidationError;
-            text = notSent ? error.message
-              : attemptedCalls ? surveyReceiptText(survey, 'unknown') : 'The target could not be verified. No photo was sent.';
-            if (attemptedCalls && !notSent) safeStatus = 'The photo field outcome is unknown. Do not retry.';
-          } finally {
-            if (!signal.aborted) completeActivity(entry);
+            if (!(error instanceof UserFacingError)) throw error;
+            report = error.message;
           }
         }
+        if (signal.aborted) return;
+        const anyFilled = outcomes.some(({ status }) => status === 'filled');
         showStreamingText('');
-        persistTurnOutput(tabId, filled ? text : '', false);
-        if (!filled) addMessage({ id: generateId(), role: 'error', text });
+        persistTurnOutput(tabId, anyFilled ? report : '', false);
+        if (!anyFilled) addMessage({ id: generateId(), role: 'error', text: report });
         // Finalize backend history with a whitelisted status, never a page payload or a model-written success message.
         if (calls.length) {
+          const safeStatus = `Photo outcomes: ${JSON.stringify(outcomes)}. The survey was not submitted. Do not retry.`;
           try {
             await sendChatTurn({
               chatId: internals.chatId, attachmentChat: true, tools: [],
-              toolResponses: calls.map((c) => toolResponse(c, filled ? { result: safeStatus } : { error: safeStatus })),
+              toolResponses: calls.map((c) => toolResponse(c, anyFilled ? { result: safeStatus } : { error: safeStatus })),
             }, { signal });
           } catch {
             if (!signal.aborted) addMessage({ id: generateId(), role: 'error', text: 'The model could not finish this turn. The page result above still applies.' });

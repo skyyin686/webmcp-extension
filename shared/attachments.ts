@@ -5,7 +5,8 @@
 
 import { imageSize } from 'image-size';
 
-export const MAX_ATTACHMENTS = 3;
+export const MAX_ATTACHMENTS = 10;
+export const MAX_TEXT_ATTACHMENTS = 3;
 export const MAX_ATTACHMENT_BYTES = 64 * 1024;
 export const MAX_TOTAL_ATTACHMENT_BYTES = 128 * 1024;
 export const MAX_CHAT_BODY_BYTES = 1024 * 1024;
@@ -41,6 +42,8 @@ export interface TextAttachment {
 
 export interface ImageAttachment {
   kind: 'image';
+  /** Identifies this model-sized copy when a survey matches photos, even if names repeat. */
+  attachmentId?: string;
   name: string;
   mediaType: 'image/png' | 'image/jpeg' | 'image/webp';
   data: string;
@@ -61,18 +64,20 @@ export interface ImageSubmission {
   files: ImageReference[];
 }
 
+const attachmentIdPattern = /^att_[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+
 export function validateImageSubmission(value: unknown): ImageSubmission | undefined {
   if (value === undefined) return undefined;
   if (!value || typeof value !== 'object' || !('mode' in value) ||
       (value.mode !== 'submit' && value.mode !== 'both') || !('files' in value) ||
       !Array.isArray(value.files) || value.files.length < 1 || value.files.length > MAX_ATTACHMENTS ||
       Object.keys(value).length !== 2) {
-    throw new AttachmentValidationError('Select one to three images to submit.');
+    throw new AttachmentValidationError(`Select 1 to ${MAX_ATTACHMENTS} images to submit.`);
   }
   const ids = new Set<string>();
   const files = value.files.map((file: unknown) => {
     if (!file || typeof file !== 'object' || !('id' in file) || typeof file.id !== 'string' ||
-        !/^att_[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(file.id) || ids.has(file.id) || !('name' in file) ||
+        !attachmentIdPattern.test(file.id) || ids.has(file.id) || !('name' in file) ||
         typeof file.name !== 'string' || Object.keys(file).length !== 2 ||
         !validateAttachmentFile(file.name, 1).startsWith('image/')) {
       throw new AttachmentValidationError('Each image reference must have a unique attachment ID and an image file name.');
@@ -120,9 +125,16 @@ export function validateAttachmentSelection(files: ReadonlyArray<{ name: string;
     throw new AttachmentValidationError(`Attach at most ${MAX_ATTACHMENTS} files per message.`);
   }
   let total = 0;
+  let textCount = 0;
   for (const file of files) {
     const mediaType = validateAttachmentFile(file.name, file.size);
-    if (!mediaType.startsWith('image/')) total += file.size;
+    if (!mediaType.startsWith('image/')) {
+      textCount++;
+      total += file.size;
+    }
+  }
+  if (textCount > MAX_TEXT_ATTACHMENTS) {
+    throw new AttachmentValidationError(`Attach at most ${MAX_TEXT_ATTACHMENTS} text files per message.`);
   }
   if (total > MAX_TOTAL_ATTACHMENT_BYTES) {
     throw new AttachmentValidationError(`The files in one message must total ${MAX_TOTAL_ATTACHMENT_BYTES / 1024} KiB or less.`);
@@ -132,8 +144,8 @@ export function validateAttachmentSelection(files: ReadonlyArray<{ name: string;
 /** Revalidates the wire representation without trusting browser MIME types or reported sizes. */
 export function validateTextAttachments(value: unknown): TextAttachment[] {
   if (value === undefined) return [];
-  if (!Array.isArray(value) || value.length > MAX_ATTACHMENTS) {
-    throw new AttachmentValidationError(`Attachments must be a list of at most ${MAX_ATTACHMENTS} text files.`);
+  if (!Array.isArray(value) || value.length > MAX_TEXT_ATTACHMENTS) {
+    throw new AttachmentValidationError(`Attachments must be a list of at most ${MAX_TEXT_ATTACHMENTS} text files.`);
   }
   const sizes: Array<{ name: string; size: number }> = [];
   const attachments = value.map((item: unknown) => {
@@ -248,7 +260,11 @@ export function validateAttachments(value: unknown): Attachment[] {
     if (Math.max(image.width, image.height) > MAX_IMAGE_DIMENSION) {
       throw new AttachmentValidationError('Images sent to the model must be at most 2048 pixels on their longest edge.');
     }
-    return { kind: 'image', name: item.name, ...image, data: item.data };
+    const attachmentId = 'attachmentId' in item ? item.attachmentId : undefined;
+    if (attachmentId !== undefined && (typeof attachmentId !== 'string' || !attachmentIdPattern.test(attachmentId))) {
+      throw new AttachmentValidationError('The model image has an invalid attachment ID.');
+    }
+    return { kind: 'image', name: item.name, ...image, data: item.data, ...(attachmentId && { attachmentId }) };
   });
   validateTextAttachments(attachments.filter((attachment) => !isImageAttachment(attachment)));
   return attachments;

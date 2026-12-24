@@ -11,6 +11,7 @@ import { streamText } from 'ai';
 import { createGoogleGenerativeAI } from '@ai-sdk/google';
 import { appendTurnMessages, buildTools, getPendingToolCalls, hasPendingToolCalls, omitPreviousImages } from '../../server/tools.ts';
 import { validateImageAttachments } from '../../server/attachments.ts';
+import { validateAttachments } from '../../shared/attachments.ts';
 import { makeImage, paddedPng } from '../imageFixtures.js';
 
 test('buildTools declares the page tools, and leaves them without an execute', () => {
@@ -235,6 +236,22 @@ test('mixed attachments preserve order and native image parts; later questions r
   assert.equal(next.length, 2);
   const imageOnly = appendTurnMessages([], { attachments: [image] });
   assert.ok(JSON.stringify(imageOnly).includes('"type":"file"'));
+});
+
+test('vision inputs with the same filename keep their attachment IDs next to the matching pixels', async () => {
+  const first = { ...await makeImage(), attachmentId: `att_${crypto.randomUUID()}` };
+  const second = { ...await makeImage('png', 7, 9), attachmentId: `att_${crypto.randomUUID()}` };
+  assert.throws(() => validateAttachments([{ ...first, attachmentId: 'not-an-id' }]), /invalid attachment ID/);
+  const [message] = appendTurnMessages([], { attachments: validateAttachments([first, second]) });
+  assert.ok(message.role === 'user' && Array.isArray(message.content));
+  const parts = message.content;
+  for (const [index, file] of [first, second].entries()) {
+    const label: (typeof parts)[number] = parts[index * 2];
+    const pixels: (typeof parts)[number] = parts[index * 2 + 1];
+    assert.ok(label.type === 'text' && label.text.includes(file.attachmentId));
+    assert.ok(pixels.type === 'file' && pixels.data instanceof Uint8Array);
+    assert.equal(Buffer.from(pixels.data).toString('base64'), file.data);
+  }
 });
 
 test('server fully decodes images instead of trusting their headers', async () => {
