@@ -19,7 +19,12 @@ interface SurveyFixture {
   extraQuestions: Array<typeof photoField>;
   reads: object[];
   writes: object[];
-  photos: Record<string, string>;
+  photos: Record<string, Array<{ name: string; data: string }>>;
+  offerReplacement: boolean;
+  invalidateToken: boolean;
+  failAfterRemoval: boolean;
+  lifetimeMs: number;
+  lastIssued: string;
   submissions: number;
 }
 
@@ -27,7 +32,7 @@ declare global {
   interface Window { __surveyFixture: SurveyFixture }
 }
 
-test('Smoke - pair photos with pinned Survey123 fields, never overwrite or submit, and show only verified results', {
+test('Smoke - pair Survey123 photos, replace only after explicit approval, and never submit the survey', {
   skip: smokeSkipReason(), timeout: 90_000,
 }, async (t) => {
   // Every request on this page is intercepted locally. No real survey or model endpoint is contacted.
@@ -40,7 +45,9 @@ test('Smoke - pair photos with pinned Survey123 fields, never overwrite or submi
   const alternatePath = '/fixture/other_photo';
   const modelClaim = 'Model claim: the entire survey was submitted.';
   const finished = (text: string) => sidebar.waitForFunction((text) =>
-    document.body.innerText.includes(text) && !document.querySelector('button[aria-label="stop"]'), SIDEBAR_POLLING, text);
+    document.querySelector('input[aria-label="Choose attachments"]:enabled') !== null &&
+    Array.from(document.querySelectorAll('#chatStream .msg-body, #chatStream .ai-response')).at(-1)?.textContent?.includes(text),
+  SIDEBAR_POLLING, text);
   const enqueue = (extra = false) => server.enqueueReplies((body) => ({
     text: modelClaim,
     functionCalls: [
@@ -62,7 +69,9 @@ test('Smoke - pair photos with pinned Survey123 fields, never overwrite or submi
       if (!model) throw new Error('WebMCP unavailable.');
       const state: SurveyFixture = {
         session: 'local-session-A', duplicate: false, unknown: false, extraQuestions: [], reads: [], writes: [], photos: {}, submissions: 0,
+        offerReplacement: false, invalidateToken: false, failAfterRemoval: false, lifetimeMs: 60_000, lastIssued: '',
       };
+      const tickets = new Map<string, { session: string; path: string; oldFiles: string; proposed: string; expires: number }>();
       window.__surveyFixture = state;
       await model.registerTool({ name: 'read_form', description: 'Read the current form.', inputSchema: lookupSchema,
         annotations: { readOnlyHint: true }, execute: (args) => {
@@ -80,12 +89,35 @@ test('Smoke - pair photos with pinned Survey123 fields, never overwrite or submi
           state.writes.push(args);
           if (!('formSessionId' in args) || args.formSessionId !== state.session || !('answers' in args) ||
               !Array.isArray(args.answers) || args.answers.length !== 1) throw new Error('Invalid fixture arguments.');
-          const [{ path, value }] = args.answers;
+          const [{ path, value, overwriteToken }] = args.answers;
           if (state.unknown) return { ok: true, echoed: value };
-          if (state.photos[path]) return { status: 'failed', results: [
-            { path, status: 'rejected', mutation: 'not_modified', code: 'IMAGE_NOT_EMPTY_OR_BUSY' },
-          ] };
-          state.photos[path] = value.data;
+          const existing = state.photos[path] ?? [];
+          const reject = (code: string) => ({ status: 'failed', results: [{ path, status: 'rejected', mutation: 'not_modified', code }] });
+          if (overwriteToken !== undefined) {
+            const ticket = tickets.get(overwriteToken);
+            tickets.delete(overwriteToken);
+            if (!ticket || state.invalidateToken) return reject('OVERWRITE_CONFIRMATION_INVALID');
+            if (ticket.expires <= Date.now()) return reject('OVERWRITE_CONFIRMATION_EXPIRED');
+            if (ticket.session !== state.session || ticket.path !== path || ticket.oldFiles !== JSON.stringify(existing) ||
+                ticket.proposed !== JSON.stringify(value)) return reject('OVERWRITE_CONFIRMATION_CHANGED');
+            if (state.failAfterRemoval) {
+              state.photos[path] = [];
+              return { status: 'failed', results: [{ path, status: 'failed', mutation: 'unknown', mayHaveChanged: true }] };
+            }
+          } else if (existing.length) {
+            if (!state.offerReplacement) return reject('IMAGE_NOT_EMPTY_OR_BUSY');
+            const token = `local-approval+/${crypto.randomUUID()}==`;
+            const expires = Date.now() + state.lifetimeMs;
+            state.lastIssued = token;
+            tickets.set(token, { session: state.session, path, oldFiles: JSON.stringify(existing), proposed: JSON.stringify(value), expires });
+            return { formSessionId: state.session, status: 'confirmation_required', results: [{
+              path, status: 'confirmation_required', mutation: 'not_modified', code: 'OVERWRITE_CONFIRMATION_REQUIRED',
+              overwriteConfirmation: { token, expiresAt: new Date(expires).toISOString(), currentValueFormat: 'attachment-filenames',
+                label: [question, ...state.extraQuestions].find((q) => q.path === path)?.label,
+                currentValue: existing.map((file) => file.name), proposedValue: [value.name] },
+            }] };
+          }
+          state.photos[path] = [{ name: value.name, data: value.data }];
           return { status: 'completed', results: [{ path, status: 'applied', validation: 'valid', mutation: 'modified' }] };
         },
       });
@@ -141,13 +173,13 @@ test('Smoke - pair photos with pinned Survey123 fields, never overwrite or submi
     await finished('Permission denied. No photo was sent');
     assert.equal(await page.evaluate(() => window.__surveyFixture.writes.length), 1);
 
-    await page.evaluate((path) => { window.__surveyFixture.photos[path] = 'existing-private-photo'; }, photoField.path);
+    await page.evaluate((path) => { window.__surveyFixture.photos[path] = [{ name: 'old.jpg', data: 'existing-private-photo' }]; }, photoField.path);
     enqueue();
     await sendPhoto(true);
     await readPermissionCard(sidebar);
     await clickOrThrow(sidebar, SELECTORS.permissionUntilClose);
     await finished('No photo was replaced.');
-    assert.equal(await page.evaluate((path) => window.__surveyFixture.photos[path], photoField.path), 'existing-private-photo');
+    assert.equal(await page.evaluate((path) => window.__surveyFixture.photos[path][0].data, photoField.path), 'existing-private-photo');
     assert.equal(await page.evaluate(() => window.__surveyFixture.writes.length), 2);
 
     await page.evaluate(() => { window.__surveyFixture.duplicate = true; window.__surveyFixture.unknown = true; });
@@ -223,7 +255,7 @@ test('Smoke - pair photos with pinned Survey123 fields, never overwrite or submi
       assert.deepEqual(writes, files.map((f, i) => ({
         formSessionId: 'local-session-B', answers: [{ path: paths[i], value: f }],
       })));
-      assert.equal(await page.evaluate((p) => window.__surveyFixture.photos[p], photoField.path), 'existing-private-photo');
+      assert.equal(await page.evaluate((p) => window.__surveyFixture.photos[p][0].data, photoField.path), 'existing-private-photo');
       const statuses = JSON.stringify(result.toolResponses);
       assert.match(statuses, /filled.*occupied.*filled/);
       for (const data of [...files.map((f) => f.data), ...paths, 'local-session-B', 'fixture-read-private-marker', 'existing-private-photo']) {
@@ -254,6 +286,125 @@ test('Smoke - pair photos with pinned Survey123 fields, never overwrite or submi
       await clickOrThrow(sidebar, `${picker} button`, 'Use these matches');
       await finished('overview.png: skipped.');
       assert.equal(await page.evaluate(() => window.__surveyFixture.writes.length), before + files.length + 1);
+      assert.equal(await page.evaluate(() => window.__surveyFixture.submissions), 0);
+      assert.equal(server.pendingReplyCount(), 0);
+    });
+
+    await t.test('a panel grant cannot replace A with B; cancel, approve, stale files, invalid tokens and expiry are distinct', async () => {
+      await clickOrThrow(sidebar, SELECTORS.newChatButton);
+      await sidebar.waitForFunction(() => !document.querySelector('.user-bubble') &&
+        document.querySelector('input[aria-label="Choose attachments"]:enabled') !== null, SIDEBAR_POLLING);
+      const field = { ...photoField, label: 'Replacement fixture photo', path: '/fixture/replaceable' };
+      await page.evaluate((q) => {
+        window.__surveyFixture.extraQuestions = [q];
+        window.__surveyFixture.offerReplacement = true;
+      }, field);
+      const a = { ...await makeImage('png', 7, 9), name: 'before A.png' };
+      const b = { ...await makeImage('png', 11, 13), name: 'after B.png' };
+      const other = { name: 'private angle 2.png', data: (await makeImage('png', 3, 5)).data };
+      const files = () => page.evaluate((p) => window.__surveyFixture.photos[p], field.path);
+      const writes = () => page.evaluate(() => window.__surveyFixture.writes.length);
+      const grant = '.tool-permission-card--consequential';
+      const log: string[] = [];
+      sidebar.on('console', (msg) => log.push(msg.text()));
+      page.on('console', (msg) => log.push(msg.text()));
+      const send = async (file: typeof a, reuse = false) => {
+        await sidebar.waitForSelector('input[aria-label="Choose attachments"]:enabled');
+        if (reuse) await clickOrThrow(sidebar, `button[aria-label="Use ${file.name} again"]`);
+        else await addImage(sidebar, file);
+        await chooseImageUse(sidebar, 'submit');
+        server.enqueueReplies((body) => ({ functionCalls: [{ name: 'match_survey_photos', args: { matches: [{
+          attachmentId: body.imageSubmission!.files[0].id, questionId: modelPhotoQuestions(body.message).find((q) => q.label === field.label)!.id,
+          basis: 'text', quote: field.label,
+        }] } }] }), { text: modelClaim });
+        await submitPromptInSidebar(sidebar, `Refill the "${field.label}" question with this photo.`);
+      };
+      const existingA = { name: a.name, data: a.data };
+      const replacementB = { name: b.name, data: b.data };
+      const start = await writes();
+      await send(a);
+      await finished(`${a.name}: The page confirmed that`);
+      assert.deepEqual(await files(), [existingA]);
+      assert.equal(await writes(), start + 1);
+
+      // A previous tool grant and a request to refill are both in effect. Neither can authorize removal.
+      await send(b);
+      await sidebar.waitForSelector(grant);
+      assert.deepEqual(await files(), [existingA]);
+      assert.equal(await writes(), start + 2);
+      assert.equal(await sidebar.$(SELECTORS.permissionUntilClose), null);
+      assert.equal(await sidebar.$(SELECTORS.permissionAlwaysAllow), null);
+      await clickOrThrow(sidebar, SELECTORS.permissionDeny, 'Keep existing photos');
+      await finished('Replacement canceled');
+      assert.equal(await writes(), start + 2, 'declining sends no second call');
+      assert.deepEqual(await files(), [existingA]);
+
+      await page.evaluate(({ path, other }) => { window.__surveyFixture.photos[path].push(other); }, { path: field.path, other });
+      await send(b, true);
+      await sidebar.waitForSelector(grant);
+      const ticket = await page.evaluate(() => window.__surveyFixture.lastIssued);
+      const preview = await sidebar.$eval(grant, (card) => card.textContent ?? '');
+      for (const text of [origin, field.label, field.path, a.name, other.name, b.name, 'does not append', 'old files may already be removed']) {
+        assert.ok(preview.includes(text));
+      }
+      assert.ok(!preview.includes(ticket));
+      assert.deepEqual(await files(), [existingA, other]);
+      await sidebar.$eval(SELECTORS.permissionAllow, (button) => { (button as HTMLButtonElement).click(); (button as HTMLButtonElement).click(); });
+      await finished('were replaced.');
+      assert.equal(await writes(), start + 4, 'only one token-bearing call even on a double click');
+      assert.deepEqual(await files(), [replacementB]);
+      const args = { path: field.path, value: b };
+      assert.deepEqual(await page.evaluate(() => window.__surveyFixture.writes.slice(-2)), [
+        { formSessionId: 'local-session-B', answers: [args] },
+        { formSessionId: 'local-session-B', answers: [{ ...args, overwriteToken: ticket }] },
+      ]);
+
+      for (const change of ['invalid token', 'same-name old file changed']) {
+        const before = await writes();
+        await send(a, true);
+        await sidebar.waitForSelector(grant);
+        await page.evaluate(({ path, change }) => {
+          window.__surveyFixture.invalidateToken = change === 'invalid token';
+          if (change !== 'invalid token') window.__surveyFixture.photos[path][0].data = 'new-revision';
+        }, { path: field.path, change });
+        await clickOrThrow(sidebar, SELECTORS.permissionAllow, 'Replace all photos');
+        await finished('is no longer valid');
+        assert.equal(await writes(), before + 2, 'no fresh preview, tokenless fallback or automatic retry');
+        assert.deepEqual(await files(), [{ ...replacementB, data: change === 'invalid token' ? b.data : 'new-revision' }]);
+        assert.match(JSON.stringify(server.chatRequests.at(-1)?.toolResponses), /replacement-invalid/);
+      }
+
+      await page.evaluate(() => { window.__surveyFixture.invalidateToken = false; window.__surveyFixture.lifetimeMs = 1800; });
+      const beforeExpiry = await writes();
+      await send(a, true);
+      await sidebar.waitForSelector(grant);
+      await finished('expired. No photo was replaced.');
+      assert.equal(await writes(), beforeExpiry + 1);
+      assert.equal(await sidebar.$(grant), null);
+
+      await page.evaluate(() => { window.__surveyFixture.lifetimeMs = 60_000; });
+      await send(a, true);
+      await sidebar.waitForSelector(grant);
+      const beforeChanged = await writes();
+      await page.evaluate(() => { window.__surveyFixture.session = 'replacement-form-session'; });
+      await clickOrThrow(sidebar, SELECTORS.permissionAllow, 'Replace all photos');
+      await finished('No replacement was sent.');
+      assert.equal(await writes(), beforeChanged, 'a changed form stops before the token-bearing request');
+
+      await page.evaluate(() => { window.__surveyFixture.failAfterRemoval = true; });
+      await send(a, true);
+      await sidebar.waitForSelector(grant);
+      await clickOrThrow(sidebar, SELECTORS.permissionAllow, 'Replace all photos');
+      await finished('its outcome is unconfirmed');
+      assert.equal(await writes(), beforeChanged + 2);
+      assert.deepEqual(await files(), [], 'failed processing can leave the old photos removed');
+      assert.match(JSON.stringify(server.chatRequests.at(-1)?.toolResponses), /unknown/);
+      const visibleHistory = await sidebar.$eval('#chatStream', (stream) => stream.textContent ?? '');
+      for (const secret of ['local-approval+/', a.data, b.data, other.name, other.data]) {
+        assert.ok(!JSON.stringify(server.chatRequests).includes(secret));
+        assert.ok(!visibleHistory.includes(secret));
+        assert.ok(!log.some((line) => line.includes(secret)));
+      }
       assert.equal(await page.evaluate(() => window.__surveyFixture.submissions), 0);
       assert.equal(server.pendingReplyCount(), 0);
     });

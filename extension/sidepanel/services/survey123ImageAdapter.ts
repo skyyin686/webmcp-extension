@@ -7,7 +7,7 @@ import { Validator } from '@cfworker/json-schema';
 import { inspectImage, MAX_ATTACHMENTS, validateAttachmentFile } from '../../../shared/attachments.ts';
 import { isSurveyDeployment, type SurveyDeployment } from '../../../shared/survey123Deployments.ts';
 import {
-  UserFacingError, type AttachmentSummary, type AttachmentToolConsent, type PendingSurveyQuestion, type SurveyPhotoQuestion,
+  UserFacingError, type AttachmentSummary, type AttachmentToolConsent, type PendingSurveyQuestion, type PhotoReplacementPreview, type SurveyPhotoQuestion,
   type ToolDeclaration, type WebMCPTool,
 } from '../types/index.js';
 import { bytesBase64 } from './attachments.js';
@@ -311,9 +311,12 @@ export async function matchSurveyPhotos(
   return rows;
 }
 
-function pageArguments(plan: SurveyPhotoPlan, data: string) {
+function pageArguments(plan: SurveyPhotoPlan, data: string, overwriteToken?: string) {
   const { name, localImage: { mediaType, width, height } } = plan.file;
-  return { formSessionId: plan.formSessionId, answers: [{ path: plan.path, value: { kind: 'image', name, mediaType, width, height, data } }] };
+  return { formSessionId: plan.formSessionId, answers: [{
+    path: plan.path, value: { kind: 'image', name, mediaType, width, height, data },
+    ...(overwriteToken !== undefined && { overwriteToken }),
+  }] };
 }
 
 export function surveyPhotoConsent(plan: SurveyPhotoPlan): AttachmentToolConsent {
@@ -325,26 +328,67 @@ export function surveyPhotoConsent(plan: SurveyPhotoPlan): AttachmentToolConsent
   };
 }
 
-export type SurveyReceipt = 'filled' | 'occupied' | 'rejected' | 'unknown';
-export function surveyPhotoReceipt(raw: unknown, path: string, session: string, schema?: Schema): SurveyReceipt {
+export type SurveyReceipt = 'filled' | 'replaced' | 'occupied' | 'rejected' | 'unknown' |
+  'replacement-declined' | 'replacement-expired' | 'replacement-invalid' | 'replacement-unavailable';
+interface OverwriteConfirmation {
+  kind: 'confirmation_required';
+  token: string;
+  label?: string;
+  preview: PhotoReplacementPreview;
+}
+
+function filename(value: unknown): value is string {
+  return typeof value === 'string' && !!value.trim() && value.length <= 255 && !/[\\/\u0000-\u001f\u007f]/u.test(value);
+}
+
+function declaresOverwriteToken(schema: Schema): boolean {
+  const answers = record(schema.properties) && schema.properties.answers;
+  const item = record(answers) && answers.items;
+  const token = record(item) && record(item.properties) && item.properties.overwriteToken;
+  return record(token) && token.type === 'string';
+}
+
+export function surveyPhotoReceipt(raw: unknown, path: string, session: string, schema?: Schema): SurveyReceipt | OverwriteConfirmation {
   const parsed = payload(raw, schema);
   const body = parsed?.body;
   if (!body || ('formSessionId' in body && body.formSessionId !== session) ||
       !Array.isArray(body.results) || body.results.length !== 1) return 'unknown';
   const [row] = body.results;
-  if (!record(row) || row.path !== path || row.repeatInstanceId != null ||
+  if (!record(row) || row.path !== path || row.repeatInstanceId != null || row.mayHaveChanged === true ||
       ('formSessionId' in row && row.formSessionId !== session) || row.operation === 'append_repeat') return 'unknown';
   if (!parsed.isError && body.status === 'completed' && row.status === 'applied' && row.validation === 'valid' &&
       (!('mutation' in row) || row.mutation === 'modified') && !row.code) return 'filled';
-  if (body.status === 'confirmation_required' && row.status === 'confirmation_required' &&
-      row.mutation === 'not_modified' && row.code === 'OVERWRITE_CONFIRMATION_REQUIRED') return 'occupied';
-  if (body.status !== 'failed' || !['rejected', 'failed'].includes(String(row.status)) || row.mutation === 'modified') return 'unknown';
+  if (!parsed.isError && body.status === 'confirmation_required' && row.status === 'confirmation_required' &&
+      row.mutation === 'not_modified' && row.code === 'OVERWRITE_CONFIRMATION_REQUIRED') {
+    const c = row.overwriteConfirmation;
+    if (!record(c) || typeof c.token !== 'string' || !c.token.trim() ||
+        ('label' in c && typeof c.label !== 'string') ||
+        ('currentValueFormat' in c && c.currentValueFormat !== 'attachment-filenames') ||
+        !Array.isArray(c.currentValue) || !c.currentValue.length || !c.currentValue.every(filename) ||
+        !Array.isArray(c.proposedValue) || c.proposedValue.length !== 1 || !filename(c.proposedValue[0]) ||
+        typeof c.expiresAt !== 'string' || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/u.test(c.expiresAt)) {
+      return 'replacement-unavailable';
+    }
+    const expiresAt = Date.parse(c.expiresAt);
+    if (!Number.isFinite(expiresAt)) return 'replacement-unavailable';
+    if (expiresAt <= Date.now()) return 'replacement-expired';
+    return {
+      kind: 'confirmation_required', token: c.token, ...(typeof c.label === 'string' && { label: c.label.trim() }),
+      preview: { currentFiles: [...c.currentValue], proposedFile: c.proposedValue[0], expiresAt },
+    };
+  }
+  if (body.status !== 'failed' || !['rejected', 'failed'].includes(String(row.status)) || row.mutation !== 'not_modified') return 'unknown';
   if (row.code === 'IMAGE_NOT_EMPTY_OR_BUSY') return 'occupied';
-  return row.status === 'rejected' && row.mutation === 'not_modified' ? 'rejected' : 'unknown';
+  if (row.code === 'OVERWRITE_CONFIRMATION_EXPIRED') return 'replacement-expired';
+  if (row.code === 'OVERWRITE_CONFIRMATION_INVALID' || row.code === 'OVERWRITE_CONFIRMATION_CHANGED') return 'replacement-invalid';
+  return row.status === 'rejected' ? 'rejected' : 'unknown';
 }
 
 /** Call only after permission. The dimensions follow the page's createImageBitmap(original) contract. */
-export async function writeSurveyPhoto(plan: SurveyPhotoPlan, signal: AbortSignal, beforeDispatch: () => void): Promise<SurveyReceipt> {
+export async function writeSurveyPhoto(
+  plan: SurveyPhotoPlan, signal: AbortSignal, beforeDispatch: (phase: 'initial' | 'replacement') => void,
+  confirmReplacement: (preview: PhotoReplacementPreview) => Promise<boolean>,
+): Promise<SurveyReceipt> {
   const source = plan.file.localImage;
   const blob = source.original;
   if (blob.size < 1 || blob.size > MAX_BYTES) throw new UserFacingError('The original exceeds the Survey123 file limit. No image was sent.');
@@ -365,29 +409,51 @@ export async function writeSurveyPhoto(plan: SurveyPhotoPlan, signal: AbortSigna
     }
   } finally { bitmap.close(); }
   signal.throwIfAborted();
-  const args = pageArguments(plan, bytesBase64(bytes));
-  if (!valid(plan.writer.inputSchema, args)) throw new UserFacingError('The image does not match the original Survey123 tool schema. No image was sent.');
-  const latest = await snapshot(plan, signal);
-  if (latest.formSessionId !== plan.formSessionId || !latest.questions.some((q) => q.path === plan.path && q.label === plan.label)) throw changed();
-  await verifySurveyDocument(plan, signal);
+  const data = bytesBase64(bytes);
+  const dispatch = async (confirmation?: OverwriteConfirmation): Promise<SurveyReceipt | OverwriteConfirmation> => {
+    const args = pageArguments(plan, data, confirmation?.token);
+    if (!valid(plan.writer.inputSchema, args)) throw new UserFacingError('The image does not match the original Survey123 tool schema. No image was sent.');
+    const latest = await snapshot(plan, signal);
+    if (latest.formSessionId !== plan.formSessionId || !latest.questions.some((q) => q.path === plan.path && q.label === plan.label)) throw changed();
+    await verifySurveyDocument(plan, signal);
+    signal.throwIfAborted();
+    if (confirmation && confirmation.preview.expiresAt <= Date.now()) return 'replacement-expired';
+    beforeDispatch(confirmation ? 'replacement' : 'initial');
+    try {
+      const raw = await executeTabTool(plan.writer.name, args, plan.frameId, plan.tabId, pinnedOptions(plan, plan.writer));
+      signal.throwIfAborted();
+      return surveyPhotoReceipt(raw, plan.path, plan.formSessionId, plan.writer.outputSchema);
+    } catch (error) {
+      signal.throwIfAborted();
+      if (error instanceof UserFacingError) throw error;
+      return 'unknown'; // The site may have performed the write before the connection failed.
+    }
+  };
+  const first = await dispatch();
+  if (typeof first === 'string') return first;
+  if (first.preview.proposedFile !== plan.file.name || (first.label !== undefined && first.label !== plan.label) ||
+      !declaresOverwriteToken(plan.writer.inputSchema)) return 'replacement-unavailable';
   signal.throwIfAborted();
-  beforeDispatch();
-  try {
-    const raw = await executeTabTool(plan.writer.name, args, plan.frameId, plan.tabId, pinnedOptions(plan, plan.writer));
-    signal.throwIfAborted();
-    return surveyPhotoReceipt(raw, plan.path, plan.formSessionId, plan.writer.outputSchema);
-  } catch (error) {
-    signal.throwIfAborted();
-    if (error instanceof UserFacingError) throw error;
-    return 'unknown'; // The site may have performed the write before the connection failed.
-  }
+  const approved = await confirmReplacement(first.preview);
+  signal.throwIfAborted();
+  if (first.preview.expiresAt <= Date.now()) return 'replacement-expired';
+  if (!approved) return 'replacement-declined';
+  // Only the page can check the old attachment identities atomically, including same-name replacements.
+  const final = await dispatch(first);
+  if (typeof final !== 'string' || final === 'replacement-unavailable') return 'replacement-invalid'; // Never act on a second preview.
+  return final === 'filled' ? 'replaced' : final;
 }
 
 export function surveyReceiptText(question: SurveyPhotoQuestion, receipt: SurveyReceipt): string {
   const target = `"${question.label}" (${question.path})`;
   switch (receipt) {
     case 'filled': return `The page confirmed that ${target} was filled.`;
-    case 'occupied': return `${target} already has a photo or is processing a file. No photo was replaced.`;
+    case 'replaced': return `The page confirmed that all previous photos in ${target} were replaced.`;
+    case 'occupied': return `The page reported that ${target} is not empty or is busy. No photo was replaced.`;
+    case 'replacement-declined': return `Replacement canceled for ${target}. No replacement was sent.`;
+    case 'replacement-expired': return `The replacement confirmation for ${target} expired. No photo was replaced.`;
+    case 'replacement-invalid': return `The replacement confirmation for ${target} is no longer valid. Check the field before requesting another preview.`;
+    case 'replacement-unavailable': return `The page did not provide a valid replacement preview for ${target}. No replacement was sent.`;
     case 'rejected': return `The page rejected the write to ${target}. No photo was changed.`;
     case 'unknown': return `The write to ${target} was attempted, but its outcome is unconfirmed. Check the field before retrying.`;
   }

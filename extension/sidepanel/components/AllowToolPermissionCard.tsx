@@ -56,7 +56,7 @@ export function AllowToolPermissionCard({
   toolName,
   toolDescription,
   origin,
-  consequential = false,
+  consequential: declaredConsequential = false,
   attachmentConsent,
   onAllow,
   onAlwaysAllow,
@@ -64,6 +64,8 @@ export function AllowToolPermissionCard({
   onDeny,
 }: AllowToolPermissionCardProps) {
   const siteLabel = labelForOrigin(origin);
+  const replacement = attachmentConsent?.replacement;
+  const consequential = declaredConsequential || Boolean(replacement);
   // "Always" would promise more than this does. The grant lasts until the chat
   // is reset or the panel closes, and that has to be on the button itself: a
   // `title` is not read out by a screen reader that already has a label, and
@@ -98,7 +100,7 @@ export function AllowToolPermissionCard({
         </div>
         <div className="tool-permission-card__title-group">
           <h3 id="permission-title" className="tool-permission-card__title">
-            {consequential ? 'This action may be irreversible' : attachmentConsent ? 'Allow this tool call?' : 'Allow tool actions'}
+            {replacement ? 'Replace all existing photos?' : consequential ? 'This action may be irreversible' : attachmentConsent ? 'Allow this tool call?' : 'Allow tool actions'}
           </h3>
           <p className="tool-permission-card__subtitle">
             {consequential || attachmentConsent
@@ -123,21 +125,32 @@ export function AllowToolPermissionCard({
       {attachmentConsent && (
         <>
           <p id="permission-attachment-warning" className="tool-permission-card__warning">
-            This chat contains files. Allowing this call sends the parameters below to the
-            target website. Review the data before continuing.
+            {replacement ? 'The page has not changed this question. Your approval applies only to this replacement.' :
+              'This chat contains files. Allowing this call sends the parameters below to the target website. Review the data before continuing.'}
           </p>
           <div className="tool-permission-card__call-details">
             <p className="tool-permission-card__target">
               <strong>Target website</strong>
               <span dir="ltr">{attachmentConsent.origin}</span>
             </p>
-            <strong id="permission-parameters-label">Parameters to send</strong>
-            <pre className="tool-permission-card__parameters" tabIndex={0} dir="ltr" aria-labelledby="permission-parameters-label">
-              {attachmentConsent.argumentsJson}
-            </pre>
+            {replacement ? (
+              <div className="tool-permission-card__target">
+                <strong>Existing files to remove ({replacement.currentFiles.length})</strong>
+                <ul>{replacement.currentFiles.map((name, index) => <li key={index}><bdi>{name}</bdi></li>)}</ul>
+                <strong>Replacement file: <bdi>{replacement.proposedFile}</bdi></strong>
+                <span>Confirmation expires at <time dateTime={new Date(replacement.expiresAt).toISOString()}>{new Date(replacement.expiresAt).toLocaleTimeString()}</time>.</span>
+              </div>
+            ) : (
+              <>
+                <strong id="permission-parameters-label">Parameters to send</strong>
+                <pre className="tool-permission-card__parameters" tabIndex={0} dir="ltr" aria-labelledby="permission-parameters-label">
+                  {attachmentConsent.argumentsJson}
+                </pre>
+              </>
+            )}
             {attachmentConsent.originals && (
               <div className="original-image-consent">
-                <strong>Original files to send</strong>
+                <strong>{replacement ? 'Photo question and new original' : 'Original files to send'}</strong>
                 <p>These fields receive the original bytes, not the preview. Original files can contain GPS location and other metadata.</p>
                 {attachmentConsent.originals.map((file) => (
                   <div key={file.field}>
@@ -153,9 +166,8 @@ export function AllowToolPermissionCard({
 
       {consequential && (
         <p id="permission-warning" className="tool-permission-card__warning">
-          {siteLabel ? `${siteLabel} says this` : 'This'} action may not be possible to reverse
-          (such as a payment, order, message, or deletion). You will always be asked to confirm,
-          even if alerts are turned off.
+          {replacement ? 'This replaces all photos in this question. It does not append a photo. If the new file fails to process, the old files may already be removed.' :
+            `${siteLabel ? `${siteLabel} says this` : 'This'} action may not be possible to reverse (such as a payment, order, message, or deletion). You will always be asked to confirm, even if alerts are turned off.`}
         </p>
       )}
 
@@ -166,14 +178,14 @@ export function AllowToolPermissionCard({
           className="tool-permission-card__btn tool-permission-card__btn--deny"
           onClick={onDeny}
         >
-          {consequential ? 'Cancel' : 'Don’t allow'}
+          {replacement ? 'Keep existing photos' : consequential ? 'Cancel' : 'Don’t allow'}
         </button>
         <button
           type="button"
           className="tool-permission-card__btn tool-permission-card__btn--allow"
           onClick={onAllow}
         >
-          {attachmentConsent ? 'Allow once' : 'Allow'}
+          {replacement ? 'Replace all photos' : attachmentConsent ? 'Allow once' : 'Allow'}
         </button>
       </div>
 

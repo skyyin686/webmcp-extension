@@ -236,8 +236,11 @@ function decideTool(query: ToolPermissionQuery, tool: WebMCPTool, signal: AbortS
   });
 }
 
+type SurveyWriteStage = 'initial' | 'preview' | 'replacement';
+
 async function requestSurveyWrite(
-  plan: SurveyPhotoPlan, sensitiveActionAlerts: boolean, signal: AbortSignal, beforeDispatch: () => void,
+  plan: SurveyPhotoPlan, sensitiveActionAlerts: boolean, signal: AbortSignal,
+  onStage: (stage: SurveyWriteStage) => void,
 ): Promise<SurveyReceipt | 'denied'> {
   await verifySurveyDocument(plan, signal);
   const query: ToolPermissionQuery = {
@@ -246,12 +249,24 @@ async function requestSurveyWrite(
     readOnlyHint: plan.writer.readOnlyHint, consequentialHint: plan.writer.consequentialHint,
     inputArgs: { attachmentId: plan.file.id, path: plan.path },
   };
-  const decision = await decideTool(query, plan.writer, signal, surveyPhotoConsent(plan));
+  const consent = surveyPhotoConsent(plan);
+  const decision = await decideTool(query, plan.writer, signal, consent);
   signal.throwIfAborted();
   if (decision === 'deny') return 'denied';
-  return writeSurveyPhoto(plan, signal, () => {
-    if (decision) applyToolPermissionDecision(decision, query);
-    beforeDispatch();
+  return writeSurveyPhoto(plan, signal, (stage) => {
+    if (stage === 'initial' && decision) applyToolPermissionDecision(decision, query);
+    onStage(stage);
+  }, async (replacement) => {
+    onStage('preview');
+    await verifySurveyDocument(plan, signal);
+    const remaining = replacement.expiresAt - Date.now();
+    if (remaining <= 0) return false;
+    const untilExpiry = remaining <= 2_147_483_647 ? AbortSignal.any([signal, AbortSignal.timeout(remaining)]) : signal;
+    // Always ask for this specific replacement, even with a panel grant for the first write.
+    return await askToolPermission(plan.tabId, untilExpiry, {
+      toolName: plan.writer.name, origin: plan.target.origin, consequential: true,
+      attachmentConsent: { ...consent, replacement }, canAllowAlways: false, canAllowUntilClose: false,
+    }) === 'allow';
   });
 }
 
@@ -894,12 +909,14 @@ export function useAgentSession(
                 if (!question) continue;
                 const plan = { ...survey, ...question, file };
                 const entry = logActivity(plan.writer.name);
-                let dispatched = false;
+                const transfer: { stage?: SurveyWriteStage } = {};
                 try {
-                  const receipt = await requestSurveyWrite(plan, sensitiveActionAlertsRef.current, signal, () => {
-                    attemptedCalls++;
-                    dispatched = true;
-                    lines[index] = `${file.name}: ${surveyReceiptText(plan, 'unknown')}`;
+                  const receipt = await requestSurveyWrite(plan, sensitiveActionAlertsRef.current, signal, (current) => {
+                    transfer.stage = current;
+                    if (current !== 'preview') attemptedCalls++;
+                    lines[index] = current === 'preview'
+                      ? `${file.name}: "${plan.label}" (${plan.path}) requested confirmation. No replacement has been sent.`
+                      : `${file.name}: ${surveyReceiptText(plan, 'unknown')}`;
                     progress();
                   });
                   if (signal.aborted) return;
@@ -907,9 +924,17 @@ export function useAgentSession(
                   lines[index] = receipt === 'denied'
                     ? `${file.name}: "${plan.label}" (${plan.path}): Permission denied. No photo was sent.`
                     : `${file.name}: ${surveyReceiptText(plan, receipt)}`;
-                  if (receipt === 'unknown') break;
+                  if (receipt === 'unknown' || receipt === 'replacement-expired' || receipt === 'replacement-invalid' ||
+                      receipt === 'replacement-unavailable') break;
                 } catch (error) {
                   if (signal.aborted) return;
+                  // A preview is a receipt for the first transfer, not a dispatched replacement.
+                  if (transfer.stage === 'preview') {
+                    outcomes[index].status = 'replacement-invalid';
+                    lines[index] = `${file.name}: "${plan.label}" (${plan.path}): The replacement could no longer be verified. No replacement was sent.`;
+                    break;
+                  }
+                  const dispatched = transfer.stage !== undefined;
                   outcomes[index].status = dispatched ? 'unknown' : 'not run';
                   const reason = error instanceof UserFacingError || error instanceof AttachmentValidationError ? error.message
                     : 'The target or original could not be verified. No photo was sent.';
@@ -928,7 +953,7 @@ export function useAgentSession(
           }
         }
         if (signal.aborted) return;
-        const anyFilled = outcomes.some(({ status }) => status === 'filled');
+        const anyFilled = outcomes.some(({ status }) => status === 'filled' || status === 'replaced');
         showStreamingText('');
         persistTurnOutput(tabId, anyFilled ? report : '', false);
         if (!anyFilled) addMessage({ id: generateId(), role: 'error', text: report });

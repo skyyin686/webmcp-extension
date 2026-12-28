@@ -102,6 +102,14 @@ export interface AttachmentToolConsent {
   /** The parameters to be sent. For original images the card shows a preview instead of Base64. */
   argumentsJson: string;
   originals?: Array<{ field: string; name: string; size: number; previewUrl?: string }>;
+  replacement?: PhotoReplacementPreview;
+}
+
+/** Display data only. The page's one-use token never enters the permission card. */
+export interface PhotoReplacementPreview {
+  currentFiles: string[];
+  proposedFile: string;
+  expiresAt: number;
 }
 
 export interface ToolDocumentGuard {

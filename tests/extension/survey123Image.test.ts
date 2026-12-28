@@ -81,7 +81,19 @@ test('only literal ordinary writable Image questions are offered, not repeats, n
   }
 });
 
-test('business receipts require positive per-question evidence and distinguish occupied or busy from unknown', () => {
+const photoConfirmation = (name: string) => ({
+  label: photoField.label, currentValueFormat: 'attachment-filenames',
+  currentValue: ['old front.jpg', 'old side.png'], proposedValue: [name],
+  token: 'opaque+fixture/token==', expiresAt: new Date(Date.now() + 60_000).toISOString(),
+});
+const confirmationReceipt = (overwriteConfirmation: unknown, formSessionId = 'session') => ({
+  formSessionId, status: 'confirmation_required', results: [{
+    path: photoField.path, status: 'confirmation_required', mutation: 'not_modified', code: 'OVERWRITE_CONFIRMATION_REQUIRED',
+    overwriteConfirmation,
+  }],
+});
+
+test('business receipts distinguish a complete replacement preview, a busy field and uncertain outcomes', () => {
   const row = { path: photoField.path, status: 'applied', validation: 'valid', mutation: 'modified' };
   const result = { formSessionId: 'session', status: 'completed', results: [row] };
   const outcome = (raw: unknown) => surveyPhotoReceipt(raw, photoField.path, 'session');
@@ -89,9 +101,26 @@ test('business receipts require positive per-question evidence and distinguish o
   const refused = { status: 'failed', results: [{ ...row, status: 'rejected', mutation: 'not_modified', code: 'IMAGE_NOT_EMPTY_OR_BUSY' }] };
   assert.equal(outcome(refused), 'occupied');
   assert.equal(outcome({ isError: true, structuredContent: refused }), 'occupied');
-  assert.equal(outcome({ status: 'confirmation_required', results: [{
-    path: row.path, status: 'confirmation_required', mutation: 'not_modified', code: 'OVERWRITE_CONFIRMATION_REQUIRED',
-  }] }), 'occupied');
+  const confirmation = photoConfirmation('replacement.png');
+  assert.deepEqual(outcome({ structuredContent: confirmationReceipt(confirmation) }), {
+    kind: 'confirmation_required', label: photoField.label, token: confirmation.token,
+    preview: { currentFiles: confirmation.currentValue, proposedFile: 'replacement.png', expiresAt: Date.parse(confirmation.expiresAt) },
+  });
+  for (const bad of [undefined, null, { ...confirmation, token: ' ' }, { ...confirmation, currentValue: [] },
+    { ...confirmation, currentValue: ['ok.jpg', { data: 'bad' }] }, { ...confirmation, proposedValue: [] },
+    { ...confirmation, proposedValue: ['one.png', 'two.png'] }, { ...confirmation, currentValueFormat: 'answer-control' },
+    { ...confirmation, expiresAt: 'not a timestamp' }]) assert.equal(outcome(confirmationReceipt(bad)), 'replacement-unavailable');
+  assert.equal(outcome(confirmationReceipt({ ...confirmation, expiresAt: new Date(0).toISOString() })), 'replacement-expired');
+  assert.equal(outcome(confirmationReceipt(confirmation, 'wrong-session')), 'unknown');
+  assert.equal(outcome({ isError: true, structuredContent: confirmationReceipt(confirmation) }), 'unknown');
+  const preview = confirmationReceipt(confirmation);
+  for (const change of [{ path: '/elsewhere' }, { repeatInstanceId: '1' }, { mutation: 'unknown' }, { mayHaveChanged: true }]) {
+    assert.equal(outcome({ ...preview, results: [{ ...preview.results[0], ...change }] }), 'unknown');
+  }
+  for (const [code, expected] of [['OVERWRITE_CONFIRMATION_INVALID', 'replacement-invalid'], ['OVERWRITE_CONFIRMATION_CHANGED', 'replacement-invalid'],
+    ['OVERWRITE_CONFIRMATION_EXPIRED', 'replacement-expired']]) {
+    assert.equal(outcome({ ...refused, results: [{ ...refused.results[0], code }] }), expected);
+  }
   assert.equal(outcome({ status: 'failed', results: [{ path: row.path, status: 'rejected', mutation: 'not_modified' }] }), 'rejected');
   for (const raw of [{ ok: true }, null, 'not JSON', { ...result, formSessionId: 'stale' }, { ...result, status: 'partial' },
     { ...result, results: [{ ...row, path: '/other' }] }, { ...result, results: [{ ...row, validation: 'invalid' }] },
@@ -171,7 +200,7 @@ test('the provider SDK accepts a batch matching call using only scoped labels, s
   for (const hidden of [batch.formSessionId, '/private/', 'private original', 'overwriteToken', 'apply_answers']) assert.ok(!wire.includes(hidden));
 });
 
-test('adapter verifies the receiving frame and same form, enforces original limits, and never follows a changed document', async () => {
+test('adapter pins both photo writes to the selected frame, form, question and original, including after approval', async (t) => {
   const topUrl = 'https://host.invalid/surveys/a';
   const frameUrl = 'https://embedded.invalid:8443/forms/a/photo';
   const deployments = parseSurveyDeployments('https://host.invalid/surveys,https://embedded.invalid:8443/forms/a');
@@ -187,7 +216,9 @@ test('adapter verifies the receiving frame and same form, enforces original limi
   const frame = { url: frameUrl, documentId: 'frame-doc', errorOccurred: false, documentLifecycle: 'active' };
   const top = { ...frame, url: topUrl, documentId: 'top-doc' };
   const form = { formSessionId: 'fixture-session', questions: [photoField] };
-  const messages: Array<{ action: string; name: string; inputArgs: Record<string, unknown> }> = [];
+  const writerReplies: unknown[] = [];
+  let onRead: (() => void) | undefined;
+  const messages: Array<{ action: string; name: string; inputArgs: Record<string, unknown>; privateContent?: boolean }> = [];
   Object.defineProperty(globalThis, 'chrome', { configurable: true, value: {
     webNavigation: { getFrame: async ({ frameId }: { frameId: number }) => frameId === 0 ? top : frame },
     runtime: { onMessage: { addListener() {}, removeListener() {} } },
@@ -195,12 +226,14 @@ test('adapter verifies the receiving frame and same form, enforces original limi
       assert.equal(tabId, 1);
       assert.deepEqual(options, { frameId: 8, documentId: 'frame-doc' });
       assert.equal(msg.action, 'EXECUTE_TOOL', 'no cross-document result lookup');
+      assert.equal(msg.privateContent, true, 'reads, first writes and replacements all use the redacted transport');
       messages.push(msg);
       if (msg.name === 'read_form') {
         assert.deepEqual(msg.inputArgs, {});
+        onRead?.();
         return JSON.stringify(form);
       }
-      return null;
+      return writerReplies.shift() ?? null;
     } },
   } });
   let decoded = 0;
@@ -221,6 +254,7 @@ test('adapter verifies the receiving frame and same form, enforces original limi
   };
   let dispatches = 0;
   const dispatch = () => { dispatches++; };
+  const noPrompt = async (): Promise<boolean> => assert.fail('No valid replacement preview should need approval here.');
   try {
     for (const bad of [
       { ...file, localImage: { ...file.localImage!, original: new Blob([blob, 'X']) } },
@@ -242,7 +276,7 @@ test('adapter verifies the receiving frame and same form, enforces original limi
     assert.equal(consent.originals?.[0].size, blob.size);
     assert.ok(!JSON.stringify(consent).includes(image.data));
     assert.equal(decoded, 0, 'preparation and consent do not encode or decode the original');
-    assert.equal(await writeSurveyPhoto(plan, signal, dispatch), 'unknown');
+    assert.equal(await writeSurveyPhoto(plan, signal, dispatch, noPrompt), 'unknown');
     assert.equal(dispatches, 1);
     assert.equal(decoded, 1);
     const writes = () => messages.filter((message) => message.name === 'apply_answers');
@@ -264,7 +298,7 @@ test('adapter verifies the receiving frame and same form, enforces original limi
       if (change === 'origin') frame.url = 'https://other.invalid/forms/a';
       if (change === 'top-document') top.documentId = 'reloaded';
       if (change === 'question') form.questions = [{ ...photoField, canFill: false }];
-      await assert.rejects(writeSurveyPhoto(next, signal, dispatch), /changed/);
+      await assert.rejects(writeSurveyPhoto(next, signal, dispatch, noPrompt), /changed/);
       frame.url = frameUrl;
       frame.documentId = 'frame-doc';
       top.documentId = 'top-doc';
@@ -273,6 +307,59 @@ test('adapter verifies the receiving frame and same form, enforces original limi
     }
     assert.equal(writes().length, 1);
     assert.equal(dispatches, 1);
+
+    const c = photoConfirmation(file.name);
+    const preview = confirmationReceipt(c, form.formSessionId);
+    for (const change of ['session', 'top-document', 'frame-document', 'frame-origin', 'question']) {
+      const before = writes().length;
+      writerReplies.push(preview);
+      await assert.rejects(writeSurveyPhoto(plan, signal, dispatch, async () => {
+        if (change === 'session') form.formSessionId = 'changed';
+        if (change === 'top-document') top.documentId = 'reloaded';
+        if (change === 'frame-document') frame.documentId = 'reloaded';
+        if (change === 'frame-origin') frame.url = 'https://other.invalid/forms/a';
+        if (change === 'question') form.questions = [{ ...photoField, canFill: false }];
+        return true;
+      }), /changed/);
+      assert.equal(writes().length, before + 1, `no replacement IPC after a change to ${change}`);
+      frame.url = frameUrl;
+      frame.documentId = 'frame-doc';
+      top.documentId = 'top-doc';
+      form.formSessionId = 'fixture-session';
+      form.questions = [photoField];
+    }
+    for (const invalid of [{ ...c, label: 'different field' }, { ...c, proposedValue: ['different.png'] }]) {
+      writerReplies.push(confirmationReceipt(invalid, form.formSessionId));
+      assert.equal(await writeSurveyPhoto(plan, signal, dispatch, noPrompt), 'replacement-unavailable');
+    }
+    const beforeStop = writes().length;
+    const stop = new AbortController();
+    writerReplies.push(preview);
+    await assert.rejects(writeSurveyPhoto(plan, stop.signal, dispatch, async () => { stop.abort(); return true; }), { name: 'AbortError' });
+    assert.equal(writes().length, beforeStop + 1);
+
+    writerReplies.push(preview, preview);
+    let prompts = 0;
+    assert.equal(await writeSurveyPhoto(plan, signal, dispatch, async (details) => {
+      prompts++;
+      assert.ok(!JSON.stringify(details).includes(c.token));
+      return true;
+    }), 'replacement-invalid', 'a second preview never starts another overwrite cycle');
+    assert.equal(prompts, 1);
+    assert.deepEqual(writes().at(-1)?.inputArgs, {
+      ...args, answers: [{ ...args.answers[0], overwriteToken: c.token }],
+    });
+    assert.equal(writes().length, beforeStop + 3);
+
+    let now = Date.now();
+    t.mock.method(Date, 'now', () => now);
+    writerReplies.push(preview);
+    const beforeExpiry = writes().length;
+    assert.equal(await writeSurveyPhoto(plan, signal, dispatch, async () => {
+      onRead = () => { now = Date.parse(c.expiresAt); }; // Expire during the last form check, not before the click.
+      return true;
+    }), 'replacement-expired');
+    assert.equal(writes().length, beforeExpiry + 1);
   } finally {
     for (const [key, descriptor] of [['chrome', savedChrome], ['createImageBitmap', savedBitmap]] as const) {
       if (descriptor) Object.defineProperty(globalThis, key, descriptor);
