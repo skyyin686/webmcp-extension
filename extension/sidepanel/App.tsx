@@ -361,6 +361,7 @@ export function App() {
                   pendingPermission
                     ? {
                         toolName: pendingPermission.toolName,
+                        formImageCount: pendingPermission.formImageCount,
                         toolDescription: pendingPermission.toolDescription,
                         origin: pendingPermission.origin,
                         consequential: pendingPermission.consequential,

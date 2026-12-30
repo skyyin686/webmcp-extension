@@ -217,6 +217,7 @@ export async function createSmokeSession(options?: {
   dismissConsent?: boolean;
   testPage?: TestPagePath;
   survey123Deployments?: string;
+  chatBackend?: { url: string; token: string };
 }): Promise<SmokeSessionContext> {
   const dismissConsent = options?.dismissConsent ?? true;
   const testPage = options?.testPage ?? '/test-page';
@@ -239,7 +240,7 @@ export async function createSmokeSession(options?: {
   };
 
   try {
-    staged = await buildStagedExtension(server.baseUrl, authToken, options?.survey123Deployments);
+    staged = await buildStagedExtension(options?.chatBackend?.url ?? server.baseUrl, options?.chatBackend?.token ?? authToken, options?.survey123Deployments);
     const launched = await launchChromeWithExtension(staged.extDir);
     browser = launched.browser;
 

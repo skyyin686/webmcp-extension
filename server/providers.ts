@@ -107,6 +107,8 @@ export interface ProviderConfig {
   /** Why no model could be made, if so. */
   problem: string | null;
   model: ChatModel | null;
+  /** A transport that preserves native images inside function results (not a JSON text representation). */
+  formImageModel: ChatModel | null;
   imageInput: boolean;
   imageInputProblem: string | null;
 }
@@ -167,6 +169,12 @@ export function loadProviders(env: DotEnv = {}): ProviderConfig {
     spec: parsed,
     problem,
     model,
+    formImageModel: !imageInput || !parsed || !model ? null
+      : parsed.providerId === 'openai' ? createOpenAI({
+        apiKey: readEnv(env, PROVIDERS.openai.keys) ?? undefined, baseURL: getEnv(env, PROVIDERS.openai.baseUrl) || undefined,
+      }).responses(parsed.modelId)
+      : parsed.providerId === 'anthropic' || (parsed.providerId === 'google' && /^gemini-(?:[3-9]|\d{2,})(?:[.-]|$)/i.test(parsed.modelId))
+        ? model : null,
     imageInput,
     imageInputProblem,
   };

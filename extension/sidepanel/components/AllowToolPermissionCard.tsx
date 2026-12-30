@@ -8,6 +8,7 @@ import type { AttachmentToolConsent } from '../types/index.js';
 
 export interface AllowToolPermissionCardProps {
   toolName: string;
+  formImageCount?: number;
   toolDescription?: string;
   /**
    * The origin the tool belongs to, such as `https://example.com`. Shown on the
@@ -54,6 +55,7 @@ function labelForOrigin(origin?: string): string {
  */
 export function AllowToolPermissionCard({
   toolName,
+  formImageCount,
   toolDescription,
   origin,
   consequential: declaredConsequential = false,
@@ -73,8 +75,8 @@ export function AllowToolPermissionCard({
   const alwaysAllowLabel = siteLabel ? `Allow on ${siteLabel} for this chat` : 'Allow for this chat';
 
   // The card also withholds standing grants if a caller accidentally offers one.
-  const showAlwaysAllow = Boolean(onAlwaysAllow) && !consequential && !attachmentConsent;
-  const showPanelGrant = Boolean(onAllowUntilClose && origin) && !consequential;
+  const showAlwaysAllow = Boolean(onAlwaysAllow) && !consequential && !attachmentConsent && !formImageCount;
+  const showPanelGrant = Boolean(onAllowUntilClose && origin) && !consequential && !formImageCount;
 
   const classNames = ['tool-permission-card'];
   if (consequential) classNames.push('tool-permission-card--consequential');
@@ -100,10 +102,10 @@ export function AllowToolPermissionCard({
         </div>
         <div className="tool-permission-card__title-group">
           <h3 id="permission-title" className="tool-permission-card__title">
-            {replacement ? 'Replace all existing photos?' : consequential ? 'This action may be irreversible' : attachmentConsent ? 'Allow this tool call?' : 'Allow tool actions'}
+            {formImageCount ? 'Share the form illustrations with the model?' : replacement ? 'Replace all existing photos?' : consequential ? 'This action may be irreversible' : attachmentConsent ? 'Allow this tool call?' : 'Allow tool actions'}
           </h3>
           <p className="tool-permission-card__subtitle">
-            {consequential || attachmentConsent
+            {formImageCount ? `Send the form text and all ${formImageCount} author-provided image(s) from ${origin} to the configured server model. No images have been sent yet.` : consequential || attachmentConsent
               ? 'Check the details before you continue.'
               : 'Let this tool complete task for you'}
           </p>
@@ -185,7 +187,7 @@ export function AllowToolPermissionCard({
           className="tool-permission-card__btn tool-permission-card__btn--allow"
           onClick={onAllow}
         >
-          {replacement ? 'Replace all photos' : attachmentConsent ? 'Allow once' : 'Allow'}
+          {formImageCount ? 'Send this batch' : replacement ? 'Replace all photos' : attachmentConsent ? 'Allow once' : 'Allow'}
         </button>
       </div>
 

@@ -193,6 +193,32 @@ test('loadProviders ignores key names the README does not document', () => {
   assert.deepEqual(load({ apiKey: 'g-test' }).configured, []);
 });
 
+test('Anthropic receives native tool_result images; legacy tool transports cannot silently stringify them', async () => {
+  assert.equal(load({ MODEL: 'ollama:vision-model', WEBMCP_IMAGE_INPUT: '1' }).formImageModel, null);
+  assert.equal(load({ MODEL: 'google:gemini-2.5-flash', GOOGLE_GENERATIVE_AI_API_KEY: 'fixture', WEBMCP_IMAGE_INPUT: '1' }).formImageModel, null);
+  const model = load({ MODEL: 'anthropic:claude-sonnet-4-5', ANTHROPIC_API_KEY: 'fixture' }).formImageModel;
+  assert.ok(model);
+  const image = await makeImage();
+  const messages = appendTurnMessages([{ role: 'user', content: 'Read this form.' }, { role: 'assistant', content: [{
+    type: 'tool-call', toolCallId: 'read-1', toolName: '_0_read_form', input: {},
+  }] }], { toolResponses: [{ functionResponse: { id: 'read-1', name: '_0_read_form', response: { result: 'Question A',
+    formImages: [{ ref: '/questions/0/images/0', mediaType: 'image/png', data: image.data }],
+  } } }] });
+  const real = globalThis.fetch;
+  let wire = '';
+  globalThis.fetch = async (_url, init) => {
+    wire = String(init?.body);
+    return new Response('{"type":"error","error":{"type":"invalid_request_error","message":"Fixture captured the request"}}', { status: 400 });
+  };
+  try {
+    await assert.rejects(generateText({ model, messages, maxRetries: 0 }));
+    const result = JSON.parse(wire).messages.at(-1).content[0];
+    assert.equal(result.type, 'tool_result');
+    assert.equal(result.tool_use_id, 'read-1');
+    assert.deepEqual(result.content.at(-1), { type: 'image', source: { type: 'base64', media_type: 'image/png', data: image.data } });
+  } finally { globalThis.fetch = real; }
+});
+
 test('a variable in the real environment wins over the same key in .env', () => {
   const saved = process.env.MODEL;
   process.env.MODEL = 'openai:gpt-4o';

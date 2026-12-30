@@ -14,9 +14,10 @@ import {
 import { formatErrorMessage } from '../services/backendBridge.js';
 import { readAttachment, visionAttachment } from '../services/attachments.js';
 import {
-  matchSurveyPhotos, namedPhotoQuestion, prepareSurveyPhotos, surveyMatchingMessage, surveyMatchingTool,
+  checkSurveyWriteInput, isSurveyReader, matchSurveyPhotos, namedPhotoQuestion, pinnedSurveyOptions, pinSurveyRead, prepareSurveyPhotos,
+  reviewAfterSurveyWrite, surveyMatchingMessage, surveyMatchingTool,
   surveyPhotoConsent, surveyReceiptText, surveyToolPairs,
-  verifySurveyDocument, writeSurveyPhoto, type SurveyPhotoPlan, type SurveyReceipt,
+  verifySurveyDocument, writeSurveyPhoto, type SurveyDocument, type SurveyPhotoPlan, type SurveyReceipt,
 } from '../services/survey123ImageAdapter.js';
 import { parseSurveyDeployments } from '../../../shared/survey123Deployments.ts';
 import { bindOriginalImages, consentOriginals, describeImageArguments, imageToolContract, materializeOriginalImages } from '../services/imageToolArguments.js';
@@ -45,6 +46,7 @@ import {
   applySpotlighting,
   applyTokenLimit,
   checkOutputSchema,
+  FormReadError, splitFormIllustrations,
   waitForToolsToSettle,
 } from '../services/toolResults.js';
 import { DEFAULT_TOOL_ROUND_LIMITS, ToolRoundLimitError, type ToolRoundLimits } from '../services/toolRoundLimits.js';
@@ -59,6 +61,7 @@ import {
   type PendingToolCheckpoint,
   type PendingToolPermission,
   type PendingSurveyQuestion,
+  type ToolDeclaration,
   UserFacingError,
   type WebMCPTool,
 } from '../types/index.js';
@@ -355,7 +358,7 @@ export function useAgentSession(
         const state = tabSessions.getState(tabId);
         const hasImages = [...state.attachments, ...state.messages.flatMap((message) => message.attachments ?? [])]
           .some((file) => file.kind === 'image');
-        if (hasImages) tabSessions.resetChat(tabId, { onDevice: onDeviceModelRef.current });
+        if (hasImages || tabSessions.getInternals(tabId).hasFormImages) tabSessions.resetChat(tabId, { onDevice: onDeviceModelRef.current });
         else tabSessions.update(tabId, { pendingPermission: null, pendingCheckpoint: null, busy: false });
       }
       clearSessionToolPermissions();
@@ -571,7 +574,7 @@ export function useAgentSession(
       tabSessions.update(tabId, { attachmentError: 'This form uses the Survey123 photo contract. Configure its HTTPS deployment in WEBMCP_SURVEY123_DEPLOYMENTS and rebuild. No image was sent.' });
       return;
     }
-    const attachmentChat = state.attachmentChat || state.attachments.length > 0;
+    let attachmentChat = state.attachmentChat || state.attachments.length > 0;
 
     // The browser holds a single on-device session, so two tabs cannot be
     // mid-turn on it at once. Saying so beats quietly wrecking both.
@@ -597,9 +600,25 @@ export function useAgentSession(
     const startOrigin = originRef.current;
     const toolsView = toolsViewFor(() => turnTabId);
     const usedOriginals = new Set<string>();
+    // Only a receipt from this document and form session can make its last illustrated snapshot stale.
+    const illustratedForms = new Map<string, {
+      document: SurveyDocument; formSessionId: string; recheck?: 'write' | 'preview';
+    }>();
+    const formSlot = (tool: WebMCPTool) => `${turnTabId}:${tool.frameId ?? 0}`;
+    const readAvailable = (tool: WebMCPTool) => {
+      const form = illustratedForms.get(formSlot(tool));
+      return tool.name !== 'read_form' || !form || (form.recheck !== undefined && isSurveyReader(tool));
+    };
+    const reviewOutstanding = () => [...illustratedForms.values()].some(form => form.recheck === 'write');
+    const notReviewed = 'The page returned a write receipt, but the updated form was not rechecked. Inspect it before repeating the write.';
     let declaredSchemas = new Map<string, string>();
-    const declareTools = () => {
-      const tools = toolsView.current;
+    const declareTools = async () => {
+      const tools = toolsView.current.filter(readAvailable);
+      // A tool refresh can follow navigation. Do not offer a stale recheck to the next model round.
+      for (const tool of tools) {
+        const form = tool.name === 'read_form' ? illustratedForms.get(formSlot(tool)) : undefined;
+        if (form?.recheck) await verifyReviewTarget(form.document);
+      }
       if (!submission) return buildToolDecls(tools);
       if (submission.mode === 'submit' && usedOriginals.size) {
         declaredSchemas.clear();
@@ -619,10 +638,17 @@ export function useAgentSession(
     const abortController = new AbortController();
     internals.abortController = abortController;
     const { signal } = abortController;
+    async function verifyReviewTarget(document: SurveyDocument) {
+      try { await verifySurveyDocument(document, signal); }
+      catch {
+        signal.throwIfAborted();
+        throw new FormReadError('The form document changed or is unavailable. The write was not rechecked; inspect the page before retrying.');
+      }
+    }
     // Replies are shown as they are written, and become messages once done.
     const showStreamingText = (text: string) => tabSessions.update(tabId, { streamingText: text });
     const onText = (text: string) => {
-      if (!signal.aborted) showStreamingText(text);
+      if (!signal.aborted && !reviewOutstanding()) showStreamingText(text);
     };
 
     // Activity logger helpers, scoped to this turn's tab.
@@ -682,7 +708,7 @@ export function useAgentSession(
      * the model. Returns null when the turn was stopped along the way.
      */
     const runToolCall = async (
-      call: NonNullable<ChatTurnResponse['functionCalls']>[number]
+      call: NonNullable<ChatTurnResponse['functionCalls']>[number], offered: readonly ToolDeclaration[],
     ): Promise<ToolResponse | null> => {
       const { name, frameId } = decodeToolName(call.name);
       // Find the tool declaration among this tab's tools without crossing frame boundaries
@@ -700,12 +726,34 @@ export function useAgentSession(
       // Explicit frameId from the tool call takes precedence over fallback tool metadata.
       const toolFrameId = frameId ?? targetTool.frameId ?? 0;
       let dispatchedOriginal = false;
+      let verifiedFormRead = false;
+      const slot = formSlot(targetTool);
+      const lastRead = illustratedForms.get(slot);
+      const isRead = name === 'read_form';
+      const protectFormRead = () => {
+        attachmentChat = true;
+        internals.hasFormImages = true;
+        tabSessions.update(tabId, { attachmentChat: true });
+      };
       try {
+        if (!readAvailable(targetTool) || (isRead && lastRead && !offered.some(t => t.name === call.name))) {
+          completeActivity(entry);
+          return toolResponse(call, { error: 'This form read was not available in this tool round. The page was not read again.' });
+        }
         const inputArgs = attachmentChat ? structuredClone(call.args) : call.args;
         const schema = targetTool.inputSchema ?? { type: 'object', properties: {} };
         const contract = imageToolContract(schema, submission?.files ?? []);
         if (!contract.parameters || (submission?.mode === 'submit' && !contract.fields.length)) {
           throw new UserFacingError('This tool is not available for this image request. No file was sent.');
+        }
+        const emptyRead = isRead && inputArgs !== null && typeof inputArgs === 'object' && !Array.isArray(inputArgs) && Object.keys(inputArgs).length === 0;
+        if (isRead && lastRead && !emptyRead) {
+          throw new FormReadError('A Survey123 recheck requires read_form({}). The page was not read again.');
+        }
+        const writeFor = name === 'apply_answers' ? lastRead : undefined;
+        if (writeFor) {
+          if (inputArgs.formSessionId !== writeFor.formSessionId) throw new UserFacingError('The write does not address the previously read form session. No write was sent.');
+          checkSurveyWriteInput(inputArgs, contract.parameters);
         }
         const bindings = bindOriginalImages(contract.fields, inputArgs, submitFiles, usedOriginals);
         if (submission?.mode === 'submit' && !bindings.length) {
@@ -725,10 +773,14 @@ export function useAgentSession(
           inputArgs,
           toolFrameId,
         };
-        let target: ToolExecutionTarget | undefined;
-        if (attachmentChat) {
+        const pinnedRead = emptyRead && isSurveyReader(targetTool)
+          ? lastRead?.document ?? await pinSurveyRead(turnTabId, toolFrameId, parseSurveyDeployments(process.env.WEBMCP_SURVEY123_DEPLOYMENTS ?? '')) : undefined;
+        verifiedFormRead = !!pinnedRead;
+        const pinned = pinnedRead ?? writeFor?.document;
+        let target: ToolExecutionTarget | undefined = pinned?.target;
+        if (!target && attachmentChat) {
           target = await getToolExecutionTarget(turnTabId, toolFrameId);
-        } else if (needsToolPermission(basePermissionQuery) || hasPanelToolPermission(targetTool.name)) {
+        } else if (!target && (needsToolPermission(basePermissionQuery) || hasPanelToolPermission(targetTool.name))) {
           try {
             target = await getToolExecutionTarget(turnTabId, toolFrameId);
           } catch {
@@ -770,6 +822,8 @@ export function useAgentSession(
         // tool call and parameters align with the user's intent before execution.
         let movedToNewTab = false;
         const pageArgs = bindings.length ? await materializeOriginalImages(inputArgs, bindings, schema, signal) : inputArgs;
+        if (lastRead && isRead) await verifyReviewTarget(lastRead.document);
+        else if (writeFor) await verifySurveyDocument(writeFor.document, signal);
         if (signal.aborted) return null;
         if (decision) applyToolPermissionDecision(decision, permissionQuery);
         for (const { image } of bindings) usedOriginals.add(image.id);
@@ -777,8 +831,9 @@ export function useAgentSession(
         attemptedCalls++;
         const rawRes = await executeTabTool(name, pageArgs, toolFrameId, turnTabId, {
           ...(target && { documentId: target.documentId }),
-          ...(attachmentChat && { privateContent: true }),
-          ...(dispatchedOriginal && target && {
+          ...((attachmentChat || isRead) && { privateContent: true }),
+          ...(pinned && pinnedSurveyOptions(pinned, targetTool, isRead)),
+          ...(!pinned && dispatchedOriginal && target && {
             originalImageTool: { schema, origin: target.origin, consequential: targetTool.consequentialHint === true },
           }),
           onTabChanged: (movedTabId) => {
@@ -798,10 +853,43 @@ export function useAgentSession(
           }
         }
 
-        const schemaViolation = checkOutputSchema(rawRes, targetTool);
-        if (schemaViolation) {
-          completeActivity(entry);
-          return toolResponse(call, { error: dispatchedOriginal ? 'The website returned an unexpected result after receiving the original file. Do not retry automatically.' : schemaViolation });
+        if (isRead && !dispatchedOriginal) {
+          const form = splitFormIllustrations(rawRes, !!pinnedRead, targetTool.outputSchema, lastRead?.formSessionId);
+          if (form) {
+            if (form.images.length) {
+              protectFormRead();
+              if (!pinnedRead || !call.id) throw new FormReadError('Could not verify the form or tool call ID. No illustrations were sent.');
+              if (onDeviceModelRef.current) throw new FormReadError('The on-device model does not support form illustrations. No images were sent to a server.');
+              await verifySurveyDocument(pinnedRead, signal);
+              const decision = await askToolPermission(tabId, signal, {
+                toolName: name, origin: pinnedRead.target.origin, formImageCount: form.images.length,
+                canAllowAlways: false, canAllowUntilClose: false,
+              });
+              if (signal.aborted) return null;
+              if (decision !== 'allow') throw new FormReadError('Sharing was declined. No form illustration batch was delivered.');
+            }
+            if (pinnedRead && (form.images.length || lastRead)) {
+              await verifySurveyDocument(pinnedRead, signal);
+              illustratedForms.set(slot, { document: pinnedRead, formSessionId: form.formSessionId });
+            }
+            completeActivity(entry);
+            return toolResponse(call, {
+              result: applySpotlighting(applyTokenLimit(form.text), targetTool, getSpotlighting(onDeviceModelRef.current)),
+              ...(form.images.length > 0 && { formImages: form.images }),
+            });
+          }
+        }
+        if (writeFor) {
+          const recheck = reviewAfterSurveyWrite(rawRes, writeFor.formSessionId, targetTool.outputSchema);
+          if (!recheck) throw new FormReadError('The apply_answers receipt could not be verified for the original form. Inspect the page before retrying; no recheck was completed.');
+          // Multiple writes before a review still permit only one new read. A preview cannot settle an earlier write.
+          if (writeFor.recheck !== 'write') writeFor.recheck = recheck;
+        } else {
+          const schemaViolation = checkOutputSchema(rawRes, targetTool);
+          if (schemaViolation) {
+            completeActivity(entry);
+            return toolResponse(call, { error: dispatchedOriginal ? 'The website returned an unexpected result after receiving the original file. Do not retry automatically.' : schemaViolation });
+          }
         }
         if (dispatchedOriginal) {
           for (const { image } of bindings) deliveredOriginals.add(image.id);
@@ -824,6 +912,10 @@ export function useAgentSession(
         if (signal.aborted) return null;
         completeActivity(entry);
         if (dispatchedOriginal) return toolResponse(call, { error: 'Original-file call failed or its outcome is unknown. Check the website before retrying.' });
+        if (verifiedFormRead || err instanceof FormReadError) {
+          protectFormRead();
+          throw err instanceof FormReadError ? err : new FormReadError('The form read could not be verified or completed. No form illustration batch was delivered.');
+        }
         const message = (err as Error)?.message || String(err);
         if (!(err instanceof ToolError)) return toolResponse(call, { error: message });
         // What a tool threw comes from the page as much as its result does, so
@@ -853,7 +945,8 @@ export function useAgentSession(
       }
       if (signal.aborted) return;
       const surveyTool = survey && surveyMatchingTool(survey);
-      const toolDecls = surveyTool ? [surveyTool] : declareTools();
+      let toolDecls = surveyTool ? [surveyTool] : await declareTools();
+      if (signal.aborted) return;
       let currentResult: ChatTurnResponse = await sendChatTurn(
         {
           message: survey ? surveyMatchingMessage(textToSend, survey) : textToSend,
@@ -986,7 +1079,7 @@ export function useAgentSession(
         currentResult.functionCalls.length > 0 &&
         !signal.aborted
       ) {
-        if (currentResult.text?.trim()) {
+        if (currentResult.text?.trim() && !reviewOutstanding()) {
           persistTurnOutput(tabId, currentResult.text, onDeviceModelRef.current);
           messageRendered = true;
         }
@@ -1014,7 +1107,7 @@ export function useAgentSession(
                         'Calls refused before dispatch and pending calls are excluded. Some attempts may have failed before execution. Do not call any more tools. Give a short summary of what you completed and what remains, based on the tool results.',
                     })
                   ),
-                  tools: declareTools(),
+                  tools: await declareTools(),
                   ...(attachmentChat && { attachmentChat: true }),
                   chatId: internals.chatId,
                 },
@@ -1028,7 +1121,7 @@ export function useAgentSession(
             if (summary?.chatId) internals.chatId = summary.chatId;
             const summaryText = summary?.functionCalls?.length ? '' : summary?.text?.trim();
             const reply = summaryText || `Stopped after attempting ${attemptedCalls} tool call${attemptedCalls === 1 ? '' : 's'}.`;
-            persistTurnOutput(tabId, reply, onDeviceModelRef.current);
+            persistTurnOutput(tabId, reviewOutstanding() ? notReviewed : reply, onDeviceModelRef.current);
             // End the tool loop even if the summary asks for more calls.
             break;
           }
@@ -1037,7 +1130,7 @@ export function useAgentSession(
         const toolResponses: ToolResponse[] = [];
         for (const call of currentResult.functionCalls) {
           if (signal.aborted) break;
-          const response = await runToolCall(call);
+          const response = await runToolCall(call, toolDecls);
           if (response) toolResponses.push(response);
         }
 
@@ -1051,13 +1144,14 @@ export function useAgentSession(
         }
         if (signal.aborted) break;
 
-        const updatedTools = declareTools();
+        toolDecls = await declareTools();
+        if (signal.aborted) break;
 
         try {
           currentResult = await sendChatTurn(
             {
               toolResponses,
-              tools: updatedTools,
+              tools: toolDecls,
               ...(attachmentChat && { attachmentChat: true }),
               chatId: internals.chatId,
             },
@@ -1088,7 +1182,7 @@ export function useAgentSession(
       if (signal.aborted) return;
 
       const stopped = stoppedByUser || limitReached !== null;
-      const reply = stopped ? '' : currentResult.text ?? '';
+      const reply = stopped ? '' : reviewOutstanding() ? notReviewed : currentResult.text ?? '';
       persistTurnOutput(tabId, reply, onDeviceModelRef.current);
       if (submission && submitFiles.some((file) => !deliveredOriginals.has(file.id))) {
         addMessage({ id: generateId(), role: 'error', text: 'The extension did not confirm delivery of every selected original. Check the website before retrying.' });
@@ -1102,7 +1196,7 @@ export function useAgentSession(
       }
 
       if (limitReached) {
-        addMessage({ id: generateId(), role: 'error', text: limitReached.message });
+        addMessage({ id: generateId(), role: 'error', text: reviewOutstanding() ? `${limitReached.message} ${notReviewed}` : limitReached.message });
       }
     } catch (err: unknown) {
       if (signal.aborted) return;

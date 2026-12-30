@@ -23,7 +23,7 @@ import {
 import { MAX_TOOL_RESPONSE_CHARS } from '../../extension/sidepanel/services/toolResults.js';
 import { DEFAULT_TOOL_ROUND_LIMITS, ToolRoundLimitError } from '../../extension/sidepanel/services/toolRoundLimits.js';
 import { type ChatTurnRequest, type WebMCPTool } from '../../extension/sidepanel/types/index.js';
-import { makeImage, withPngChunk } from '../imageFixtures.js';
+import { makeImage, paddedPng, withPngChunk } from '../imageFixtures.js';
 import { modelPhotoQuestions, photoField, surveyTools } from '../survey123Fixtures.js';
 
 const BOOK_TOOL: WebMCPTool = {
@@ -667,11 +667,13 @@ test('Survey123 rejects model-supplied paths and overwrite tokens, and consequen
     ] } }] }), { text: 'Claimed success.' },
   ]);
   const readNames: string[] = [];
+  const illustration = paddedPng(image, 800 * 1024);
+  const pageImage = { alt: null, data: illustration.data, mediaType: illustration.mediaType };
   t.mock.method(chrome.tabs, 'sendMessage', async (_tabId: number, msg: SentMessage['message']) => {
     readNames.push(msg.name ?? '');
     assert.equal(msg.name, 'read_form');
     assert.deepEqual(msg.inputArgs, {});
-    return { formSessionId: 'fixture-session', questions: [photoField] };
+    return JSON.stringify({ formSessionId: 'fixture-session', questions: [{ ...photoField, images: [pageImage, pageImage] }] });
   });
   let turn: Promise<void> | undefined;
   try {
@@ -702,6 +704,8 @@ test('Survey123 rejects model-supplied paths and overwrite tokens, and consequen
     assert.match(readSession(1).messages.at(-1)?.text ?? '', /Permission denied/);
     assert.deepEqual(readNames, ['read_form', 'read_form']);
     assert.ok(!JSON.stringify(backend.requests).includes(image.data));
+    assert.ok(!JSON.stringify(backend.requests).includes(illustration.data));
+    assert.ok(!backend.requests.some(r => r.attachments || JSON.stringify(r).includes('formImages')));
   } finally {
     resetTabSessions();
     await turn;
@@ -724,6 +728,196 @@ test('selecting an image in on-device mode reports the limitation without readin
   } finally {
     resetTabSessions();
     backend.restore();
+  }
+});
+
+test('form read pixels never cross an unapproved embedder or a document change during batch consent', async (t) => {
+  const saved = process.env.WEBMCP_SURVEY123_DEPLOYMENTS;
+  const host = 'https://host.invalid';
+  const site = 'https://frame.invalid';
+  const image = await makeImage();
+  try {
+    for (const scope of ['unapproved embedder', 'navigated document']) await t.test(scope, async (t) => {
+      resetTabSessions();
+      const browser = installTestChrome();
+      const backend = installBackend([{ functionCalls: [{ id: 'read-id', name: '_8_read_form', args: {} }] }]);
+      process.env.WEBMCP_SURVEY123_DEPLOYMENTS = scope === 'unapproved embedder' ? site : `${site},${host}`;
+      let documentId = 'frame-doc', reads = 0;
+      t.mock.method(chrome.webNavigation, 'getFrame', async ({ frameId }: { frameId: number }) => ({
+        url: frameId ? site : host, documentId: frameId ? documentId : 'top-doc', documentLifecycle: 'active', errorOccurred: false,
+      }));
+      t.mock.method(chrome.tabs, 'sendMessage', async (_id: number, msg: SentMessage['message']) => {
+        assert.equal(msg.name, 'read_form');
+        reads++;
+        return JSON.stringify({ formSessionId: 's', questions: [{ ...photoField, images: [{ alt: null, mediaType: image.mediaType, data: image.data }] }] });
+      });
+      let turn: Promise<void> | undefined;
+      try {
+        tabSessions.update(1, { tools: [{ name: 'read_form', frameId: 8, readOnlyHint: true }], userPrompt: 'Read the form.' });
+        turn = readSession(1).handleSendPrompt();
+        if (scope === 'navigated document') {
+          await waitFor(() => readSession(1).pendingPermission?.formImageCount === 1, 'form image batch consent');
+          assert.equal(readSession(1).pendingPermission?.origin, site);
+          documentId = 'another-document';
+          readSession(1).pendingPermission!.allow();
+        }
+        await turn;
+        assert.equal(reads, 1);
+        assert.equal(backend.requests.length, 1, 'no continuation with bytes, even as text');
+        assert.match(readSession(1).messages.at(-1)?.text ?? '', /[Nn]o form illustration batch was delivered/);
+      } finally {
+        resetTabSessions();
+        await turn;
+        backend.restore();
+        browser.restore();
+      }
+    });
+  } finally {
+    if (saved === undefined) delete process.env.WEBMCP_SURVEY123_DEPLOYMENTS;
+    else process.env.WEBMCP_SURVEY123_DEPLOYMENTS = saved;
+  }
+});
+
+test('post-write review is local to one illustrated form and never a retry of apply_answers', async (t) => {
+  const saved = process.env.WEBMCP_SURVEY123_DEPLOYMENTS;
+  const origin = 'https://tab-1.example';
+  process.env.WEBMCP_SURVEY123_DEPLOYMENTS = origin;
+  const { mediaType, data } = await makeImage();
+  const sessionId = 'local-story-form';
+  const tools = [0, 8].flatMap(frameId => surveyTools.slice(0, 2).map(tool => ({ ...tool, frameId })));
+  const read = (id: string, args: Record<string, unknown> = {}) => ({ id, name: '_0_read_form', args });
+  const write = (frame: number) => ({ id: 'write-story', name: `_${frame}_apply_answers`,
+    args: { formSessionId: sessionId, answers: [{ path: '/story', value: 'A local story.' }] } });
+  const listed = (r: ChatTurnRequest, name: string) => r.tools?.some(tool => tool.name === name);
+  try {
+    for (const scenario of [
+      'partial', 'failed', 'no write', 'denied', 'invalid write args', 'other frame', 'other tab',
+      'missing receipt', 'wrong receipt session', 'changed document', 'changed read session',
+      'invalid recheck args', 'declined review images', 'model skips review', 'speculative batch', 'stop before receipt',
+    ]) await t.test(scenario, async (t) => {
+      resetTabSessions();
+      const browser = installTestChrome();
+      const writes: Array<[number, number | undefined]> = [];
+      const rounds: ChatTurnRequest[] = [];
+      let reads = 0, documentId = 'original-document';
+      let releaseReceipt: (() => void) | undefined;
+      t.mock.method(chrome.webNavigation, 'getFrame', async ({ frameId }: chrome.webNavigation.GetFrameDetails) => ({
+        url: origin, documentId: `${documentId}-${frameId}`, documentLifecycle: 'active', errorOccurred: false,
+      }));
+      t.mock.method(chrome.tabs, 'sendMessage', async (tabId: number, msg: SentMessage['message'], options: chrome.tabs.MessageSendOptions) => {
+        if (msg.action === 'LIST_TOOLS') {
+          if (scenario === 'changed document' && writes.length) documentId = 'reloaded';
+          tabSessions.update(tabId, { tools: [...tools] });
+          return {};
+        }
+        assert.equal(msg.action, 'EXECUTE_TOOL', 'a write receipt must not be collected from a different document');
+        if (msg.name === 'read_form') {
+          assert.deepEqual(msg.inputArgs, {});
+          reads++;
+          return JSON.stringify({ formSessionId: reads === 2 && scenario === 'changed read session' ? 'different-session' : sessionId,
+            questions: [{ kind: 'question', path: '/story', label: `Story revision ${reads}`,
+              images: reads === 2 && scenario === 'failed' ? [] : [{ alt: null, mediaType, data }] }] });
+        }
+        assert.equal(msg.name, 'apply_answers');
+        writes.push([tabId, options.frameId]);
+        if (scenario === 'stop before receipt') await new Promise<void>(resolve => { releaseReceipt = resolve; });
+        if (scenario === 'missing receipt') return null;
+        const status = scenario === 'partial' || scenario === 'failed' ? scenario : 'completed';
+        const receipt = { formSessionId: scenario === 'wrong receipt session' ? 'different-session' : sessionId,
+          status, submitted: false, results: [{ path: '/story', status: status === 'failed' ? 'failed' : 'applied',
+            mutation: status === 'failed' ? 'unknown' : 'modified' },
+            ...(status === 'partial' ? [{ path: '/title', status: 'rejected', mutation: 'not_modified' }] : [])] };
+        return JSON.stringify({ isError: status === 'failed', content: [{ type: 'text', text: JSON.stringify(receipt) }] });
+      });
+      const otherTab = scenario === 'other tab';
+      const backend = installBackend([
+        { functionCalls: [read('first-read')] },
+        async (r) => {
+          rounds.push(r);
+          if (otherTab) {
+            tabSessions.update(2, { tools, userPrompt: 'Write in a separate tab.' });
+            await readSession(2, { sensitiveActionAlerts: false }).handleSendPrompt();
+          }
+          const action = write(scenario === 'other frame' ? 8 : 0);
+          if (scenario === 'partial') action.args.answers.push({ path: '/title', value: 'Proposed title' });
+          if (scenario === 'speculative batch') return sseResponse({ functionCalls: [action, read('not-offered-in-this-batch')] });
+          return sseResponse({ functionCalls: [otherTab || scenario === 'no write' ? read('duplicate') :
+            scenario === 'invalid write args' ? { ...action, args: { ...action.args, answers: [{ path: '/story', value: false }] } } : action] });
+        },
+        ...(otherTab ? [{ functionCalls: [write(0)] }, { text: 'Other tab finished.' }] : []),
+        (r) => { rounds.push(r); return sseResponse(scenario === 'model skips review' ? { text: 'Pretend verification succeeded.' }
+          : { functionCalls: [read('recheck', scenario === 'invalid recheck args' ? { unexpected: true } : {})] }); },
+        (r) => { rounds.push(r); return sseResponse({ text: 'Fixture finished.' }); },
+      ]);
+      let turn: Promise<void> | undefined;
+      try {
+        if (scenario !== 'denied') applyToolPermissionDecision('allowUntilClose', {
+          origin, verifiedOrigin: origin, toolName: 'apply_answers', tabId: 1,
+        });
+        tabSessions.update(1, { tools, userPrompt: 'Review the illustrated story form.' });
+        turn = readSession(1).handleSendPrompt();
+        await waitFor(() => readSession(1).pendingPermission?.formImageCount === 1, 'initial image consent');
+        readSession(1).pendingPermission!.allow();
+        if (scenario === 'denied') {
+          await waitFor(() => readSession(1).pendingPermission?.toolName === 'apply_answers', 'write permission');
+          readSession(1).pendingPermission!.deny();
+        }
+        if (scenario === 'stop before receipt') {
+          await waitFor(() => !!releaseReceipt, 'write awaiting a page receipt');
+          readSession(1).handleStop();
+          releaseReceipt!();
+        }
+        if (scenario === 'partial' || scenario === 'speculative batch' || scenario === 'declined review images') {
+          await waitFor(() => reads === 2 && readSession(1).pendingPermission?.formImageCount === 1, 'fresh review image consent');
+          const consent = readSession(1).pendingPermission!;
+          if (scenario === 'declined review images') consent.deny(); else consent.allow();
+        }
+        await turn;
+        assert.equal(listed(rounds[0], '_0_read_form'), false, 'the read is closed before any write receipt');
+        assert.ok(rounds.every(r => listed(r, '_8_read_form')), 'another frame remains independently readable');
+        if (scenario === 'stop before receipt') {
+          assert.equal(rounds.length, 1);
+          assert.equal(reads, 1);
+          assert.deepEqual(writes, [[1, 0]]);
+          assert.equal(readSession(1).pendingPermission, null);
+          return;
+        }
+        const earlyFailure = ['missing receipt', 'wrong receipt session', 'changed document'].includes(scenario);
+        const unlocked = ['partial', 'failed', 'speculative batch', 'changed read session', 'invalid recheck args', 'declined review images', 'model skips review'].includes(scenario);
+        if (earlyFailure) assert.equal(rounds.length, 1, 'unverified receipt/target stops this turn');
+        else assert.equal(listed(rounds[1], '_0_read_form'), unlocked);
+        const shouldRead = ['partial', 'failed', 'speculative batch', 'changed read session', 'declined review images'].includes(scenario);
+        assert.equal(reads, shouldRead ? 2 : 1);
+        assert.deepEqual(writes, ['denied', 'no write', 'invalid write args'].includes(scenario) ? [] :
+          [[otherTab ? 2 : 1, scenario === 'other frame' ? 8 : 0]]);
+        const last = readSession(1).messages.at(-1)!;
+        if (scenario === 'partial' || scenario === 'failed' || scenario === 'speculative batch') {
+          assert.equal(listed(rounds[2], '_0_read_form'), false);
+          const fresh = rounds[2].toolResponses![0].functionResponse.response;
+          assert.match(String(fresh.result), /Story revision 2/);
+          assert.equal(fresh.formImages?.length, scenario === 'failed' ? undefined : 1);
+          if (scenario === 'speculative batch') assert.match(rounds[1].toolResponses![1].functionResponse.response.error ?? '', /not available in this tool round/);
+        } else if (scenario === 'model skips review') {
+          assert.match(last.text, /was not rechecked/);
+          assert.doesNotMatch(last.text, /Pretend verification/);
+        } else if (earlyFailure || shouldRead || scenario === 'invalid recheck args') {
+          assert.equal(last.role, 'error');
+          assert.match(last.text, /could not be verified|not rechecked|requires read_form|Sharing was declined/);
+        } else {
+          assert.match(rounds[2].toolResponses![0].functionResponse.response.error ?? '', /not available in this tool round/);
+          if (scenario === 'invalid write args') assert.match(rounds[1].toolResponses![0].functionResponse.response.error ?? '', /does not match the declared schema/);
+        }
+      } finally {
+        resetTabSessions();
+        releaseReceipt?.();
+        await turn;
+        backend.restore();
+        browser.restore();
+      }
+    });
+  } finally {
+    if (saved === undefined) delete process.env.WEBMCP_SURVEY123_DEPLOYMENTS;
+    else process.env.WEBMCP_SURVEY123_DEPLOYMENTS = saved;
   }
 });
 

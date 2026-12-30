@@ -233,6 +233,15 @@ export function attachmentImageBytes(attachments: readonly Attachment[]): number
     total + (isImageAttachment(attachment) ? imageByteLength(attachment.data) : 0), 0);
 }
 
+export function inspectModelImage(data: string, mediaType: unknown) {
+  const image = inspectImage(decodeImageData(data));
+  if (mediaType !== image.mediaType) throw new AttachmentValidationError('Image type does not match its contents.');
+  if (Math.max(image.width, image.height) > MAX_IMAGE_DIMENSION) {
+    throw new AttachmentValidationError('Images sent to the model must be at most 2048 pixels on their longest edge.');
+  }
+  return image;
+}
+
 export function validateAttachments(value: unknown): Attachment[] {
   if (value === undefined) return [];
   if (!Array.isArray(value) || value.length > MAX_ATTACHMENTS) {
@@ -251,14 +260,10 @@ export function validateAttachments(value: unknown): Attachment[] {
       throw new AttachmentValidationError('Each image needs a file name, media type, dimensions and Base64 data.');
     }
     const mediaType = validateAttachmentFile(item.name, 1);
-    const bytes = decodeImageData(item.data);
-    const image = inspectImage(bytes);
-    if (mediaType !== image.mediaType || item.mediaType !== image.mediaType ||
+    const image = inspectModelImage(item.data, item.mediaType);
+    if (mediaType !== image.mediaType ||
         item.width !== image.width || item.height !== image.height) {
       throw new AttachmentValidationError('Image type or dimensions do not match its contents.');
-    }
-    if (Math.max(image.width, image.height) > MAX_IMAGE_DIMENSION) {
-      throw new AttachmentValidationError('Images sent to the model must be at most 2048 pixels on their longest edge.');
     }
     const attachmentId = 'attachmentId' in item ? item.attachmentId : undefined;
     if (attachmentId !== undefined && (typeof attachmentId !== 'string' || !attachmentIdPattern.test(attachmentId))) {

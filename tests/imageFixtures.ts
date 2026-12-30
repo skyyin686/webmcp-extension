@@ -7,8 +7,8 @@ import sharp from 'sharp';
 import { crc32 } from 'node:zlib';
 import type { ImageAttachment } from '../shared/attachments.ts';
 
-export async function makeImage(format: 'png' | 'jpeg' | 'webp' = 'png', width = 8, height = 4): Promise<ImageAttachment> {
-  const bytes = await sharp({ create: { width, height, channels: 3, background: '#d52b33' } }).toFormat(format).toBuffer();
+export async function makeImage(format: 'png' | 'jpeg' | 'webp' = 'png', width = 8, height = 4, background = '#d52b33'): Promise<ImageAttachment> {
+  const bytes = await sharp({ create: { width, height, channels: 3, background } }).toFormat(format).toBuffer();
   return {
     kind: 'image', name: `diagram.${format}`, width, height, data: bytes.toString('base64'),
     mediaType: format === 'png' ? 'image/png' : format === 'jpeg' ? 'image/jpeg' : 'image/webp',

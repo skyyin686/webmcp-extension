@@ -4,6 +4,7 @@
  */
 
 import type { Attachment, ImageAttachment, ImagePurpose, ImageSubmission, TextAttachment } from '../../../shared/attachments.ts';
+import type { ToolOutcome } from '../../../shared/formToolImages.ts';
 
 export interface WebMCPTool {
   name: string;
@@ -51,7 +52,7 @@ export interface ChatTurnRequest {
     functionResponse: {
       id?: string;
       name: string;
-      response: { result?: unknown; error?: string };
+      response: ToolOutcome;
     };
   }>;
   tools?: ToolDeclaration[];
@@ -141,6 +142,7 @@ export interface PendingSurveyQuestion {
  */
 export interface PendingToolPermission {
   toolName: string;
+  formImageCount?: number;
   toolDescription?: string;
   /** The origin the tool belongs to, absent for a page that has none. */
   origin?: string;

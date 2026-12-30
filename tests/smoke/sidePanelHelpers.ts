@@ -58,8 +58,8 @@ export const SELECTORS = {
  * active tab for the side panel to follow it. Background tabs never fire
  * `requestAnimationFrame`, which is what `waitForFunction` polls with by
  * default, so it would never resolve there. Poll on a timer instead.
- * (`waitForSelector` is fine without this: it watches DOM mutations, as long
- * as the `visible` / `hidden` options are not used.)
+ * Plain CSS selectors without pseudo-classes or visibility checks can use
+ * `waitForSelector`, which then watches DOM mutations.
  */
 export const SIDEBAR_POLLING = { polling: 50 } as const;
 
@@ -291,7 +291,8 @@ export async function addImages(sidebar: Page, files: TestImage[], paste = false
 
 export async function chooseImageUse(sidebar: Page, use: 'read' | 'submit' | 'both', index = 0): Promise<void> {
   const selector = `.chat-bubble .attachment:nth-child(${index + 1}) select`;
-  await sidebar.waitForSelector(`${selector} option[value="${use}"]:not(:disabled)`);
+  await sidebar.waitForFunction(query => document.querySelector(query) !== null, SIDEBAR_POLLING,
+    `${selector} option[value="${use}"]:not(:disabled)`);
   assert.deepEqual(await sidebar.select(selector, use), [use]);
 }
 

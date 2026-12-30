@@ -30,12 +30,21 @@ for (const vision of [true, false]) test(vision
   const secret = 'private-attachment-sentinel';
   const fileName = 'private-sales.csv';
   const requests: Array<{ messages: Array<{ role: string; content: unknown }>; tools?: unknown[] }> = [];
+  const nativeResults: Array<{ store: boolean; input: Array<{ type: string; call_id: string; output?: Array<{
+    type: string; image_url?: string; text?: string;
+  }> }> }> = [];
   let failNext = false;
   let callToolNext = false;
   let toolCallsNext: Array<{ id: string; name: string; input: string }> | undefined;
   const provider = http.createServer(async (req, res) => {
     let body = '';
     for await (const chunk of req) body += chunk;
+    if (req.url === '/v1/responses') {
+      nativeResults.push(JSON.parse(body));
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.end(`data: ${JSON.stringify({ type: 'response.completed', response: {} })}\n\n`);
+      return;
+    }
     requests.push(JSON.parse(body));
     if (failNext) {
       failNext = false;
@@ -125,6 +134,54 @@ for (const vision of [true, false]) test(vision
       name: 'page_tool', description: 'A page tool',
       parameters: { type: 'object', properties: { value: { type: 'string' } } },
     }];
+    const formToolTurn = async () => {
+      const tool = { name: '_2_read_form', description: 'Read the form.', parameters: { type: 'object', properties: {} } };
+      toolCallsNext = [{ id: 'form-read', name: tool.name, input: '{}' }];
+      const start = await post({ chatId: 'form-media', message: 'Read the form once.', tools: [tool] });
+      assert.match(await start.text(), /"done":true/);
+      const photos = [await makeImage(), await makeImage('png', 8, 4, '#2744ff')];
+      const response = { result: 'private-form-text-sentinel', formImages: photos.map((p, i) => ({
+        ref: `/questions/${i}/images/0`, mediaType: p.mediaType, data: p.data,
+      })) };
+      const call = { id: 'form-read', name: tool.name, response };
+      const send = (f: typeof call, extra = {}) => post({ chatId: 'form-media', toolResponses: [{ functionResponse: f }], ...extra });
+      for (const f of [{ ...call, id: 'different' }, { ...call, name: '_1_read_form' }]) {
+        const refused = await send(f);
+        assert.equal(refused.status, 400);
+        assert.match(await refused.text(), /pending read_form/);
+      }
+      const mixed = await send(call, { attachments: [photos[0]] });
+      assert.equal(mixed.status, 400);
+      assert.match(await mixed.text(), /not to tool results/);
+      if (vision) {
+        const damaged = Buffer.from(photos[0].data, 'base64');
+        damaged[damaged.indexOf(Buffer.from('IDAT')) + 4] ^= 0xff;
+        const refused = await send({ ...call, response: { ...response, formImages: [
+          response.formImages[0], { ...response.formImages[1], data: damaged.toString('base64') },
+        ] } });
+        assert.equal(refused.status, 400);
+        assert.match(await refused.text(), /questions\/1\/images\/0\. No form illustration batch was delivered/);
+      }
+      assert.equal(nativeResults.length, 0, 'no partial or unbound result reached the provider');
+      const batch = await send(call, { attachmentChat: false }); // Nested pixels alone must trigger privacy.
+      assert.equal(batch.status, vision ? 200 : 400);
+      if (!vision) {
+        assert.match(await batch.text(), /does not support images inside tool results\. No form illustration batch was delivered/);
+        assert.equal(nativeResults.length, 0);
+        return;
+      }
+      assert.match(await batch.text(), /"done":true/);
+      assert.equal(nativeResults.length, 1);
+      assert.equal(nativeResults[0].store, false);
+      const item = nativeResults[0].input.find(p => p.type === 'function_call_output');
+      assert.equal(item?.call_id, call.id);
+      assert.deepEqual(item?.output?.filter(p => p.type === 'input_image').map(p => p.image_url), photos.map(p => `data:image/png;base64,${p.data}`));
+      assert.ok(!item?.output?.some(p => p.text?.includes(photos[0].data)));
+      const next = await post({ chatId: 'form-media', message: 'Continue without new images.' });
+      assert.match(await next.text(), /"done":true/);
+      assert.ok(JSON.stringify(requests.at(-1)).includes(response.result));
+      assert.ok(!JSON.stringify(requests.at(-1)).includes(photos[0].data));
+    };
     if (!vision) {
       const image = await makeImage();
       const blocked = await post({ chatId: 'no-vision', attachments: [image], tools });
@@ -144,6 +201,7 @@ for (const vision of [true, false]) test(vision
       assert.match(await continued.text(), /"done":true/);
       assert.equal(requests.length, 2);
       assert.ok(requests.every((request) => JSON.stringify(request).includes(id) && !JSON.stringify(request).includes(image.data)));
+      await formToolTurn();
       return;
     }
     const publicReply = await post({ chatId: 'public', message: 'Public question.', attachments: [], tools });
@@ -315,12 +373,13 @@ for (const vision of [true, false]) test(vision
     assert.equal(duplicateResult.status, 409);
     assert.match(await duplicateResult.text(), /This chat exists.*TOOL_STATE_MISMATCH/);
 
+    await formToolTurn();
     const logResponse = await fetch(`${serverUrl}/logs?json=true`, { headers: { 'X-WebMCP-Auth': token } });
     assert.equal(logResponse.status, 200);
     const logText = await logResponse.text();
     assert.match(logText, /Public question/);
     assert.match(logText, /Public response/);
-    for (const privateText of [secret, fileName, image.name, image.data, ref.name, ref.id, 'Private follow-up.', 'Private failing question.']) {
+    for (const privateText of [secret, fileName, image.name, image.data, ref.name, ref.id, 'private-form-text-sentinel', 'Private follow-up.', 'Private failing question.']) {
       assert.equal(logText.includes(privateText), false, 'neither requests, replies nor provider errors may leak');
       assert.equal(`${stdout}\n${stderr}`.includes(privateText), false, 'console output must also be redacted');
     }

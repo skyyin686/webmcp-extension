@@ -5,6 +5,7 @@
 
 import { EasyLanguageModel } from 'easy-language-model';
 import { buildSystemInstruction } from '../../../shared/systemPrompt.ts';
+import { hasFormToolImages } from '../../../shared/formToolImages.ts';
 import {
   AttachmentValidationError, formatAttachmentMessage, isImageAttachment, ON_DEVICE_IMAGE_NOTICE,
   validateAttachments, type TextAttachment,
@@ -891,6 +892,7 @@ export async function sendOnDeviceChat(
   const { signal, onText, stopOnToolCall = false } = options;
   signal?.throwIfAborted();
   let attachments: TextAttachment[];
+  if (hasFormToolImages(request.toolResponses)) throw new UserFacingError('The on-device model does not accept Survey123 tool-result images. No batch was delivered.');
   if (request.imageSubmission) throw new UserFacingError(ON_DEVICE_IMAGE_NOTICE);
   try {
     const validated = validateAttachments(request.attachments);

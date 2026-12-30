@@ -5,7 +5,9 @@
 
 import { jsonSchema, tool } from 'ai';
 import type { FilePart, JSONValue, ModelMessage, TextPart, ToolCallPart, ToolResultPart, ToolSet } from 'ai';
-import { decodeImageData, formatAttachmentMessage, isImageAttachment, type Attachment, type ImageSubmission } from '../shared/attachments.ts';
+import { AttachmentValidationError, decodeImageData, formatAttachmentMessage, isImageAttachment, type Attachment, type ImageSubmission } from '../shared/attachments.ts';
+import { isFormReadName, type ToolOutcome } from '../shared/formToolImages.ts';
+export type { ToolOutcome } from '../shared/formToolImages.ts';
 
 /**
  * A page tool as the side panel declares it (`ToolDeclaration` in
@@ -21,11 +23,6 @@ export interface ToolDeclaration {
 /**
  * One tool's outcome as the side panel reports it.
  */
-export interface ToolOutcome {
-  result?: unknown;
-  error?: unknown;
-}
-
 export interface ToolResponse {
   functionResponse?: {
     id?: string;
@@ -77,6 +74,15 @@ function toToolResultOutput(response: ToolOutcome | null | undefined): ToolResul
     return { type: 'error-text', value: String(response.error) };
   }
   const result = response.result ?? '';
+  if (response.formImages) {
+    if (typeof result !== 'string') throw new AttachmentValidationError('Missing form text. Illustration batch not delivered.');
+    const value: Extract<ToolResultPart['output'], { type: 'content' }>['value'] = [{ type: 'text', text: result }];
+    for (const [index, image] of response.formImages.entries()) {
+      value.push({ type: 'text', text: `Form illustration ${index + 1} (imagePart ${index + 1} in the tree): ${image.ref}.` },
+        { type: 'file', mediaType: image.mediaType, data: { type: 'data', data: image.data } });
+    }
+    return { type: 'content', value };
+  }
   return typeof result === 'string'
     ? { type: 'text', value: result }
     : { type: 'json', value: result as JSONValue };
@@ -126,11 +132,29 @@ export interface ChatTurn {
 /** Keep the conversation text, not the pixels, when the next user message starts. */
 export function omitPreviousImages(history: ModelMessage[]): ModelMessage[] {
   return history.map((message) => {
+    if (message.role === 'tool') return { ...message, content: message.content.map(part => {
+      if (part.type !== 'tool-result' || part.output.type !== 'content' || !isFormReadName(part.toolName)) return part;
+      return { ...part, output: { type: 'text' as const, value: part.output.value.flatMap(p => p.type === 'text' ? [p.text] : [])
+        .concat('[Form illustration pixels omitted from later turns.]').join('\n') } };
+    }) };
     if (message.role !== 'user' || !Array.isArray(message.content)) return message;
     return { ...message, content: message.content.map((part) =>
       part.type === 'file' && part.mediaType.startsWith('image/')
         ? { type: 'text', text: '[Image omitted from later turns.]' } : part) };
   });
+}
+
+/** Media must answer the exact pending, parameterless read. Never use name-only or id-only fallback for it. */
+export function checkFormCallIds(history: ModelMessage[], responses: ToolResponse[]): void {
+  const pending = getPendingToolCalls(history);
+  for (const r of responses) {
+    const f = r.functionResponse;
+    if (!f?.response?.formImages) continue;
+    const call = pending.find(c => c.toolCallId === f.id && c.toolName === f.name);
+    if (!call || !call.input || typeof call.input !== 'object' || Array.isArray(call.input) || Object.keys(call.input).length) {
+      throw new AttachmentValidationError('The illustration batch does not match a pending read_form({}) call. Batch not delivered.');
+    }
+  }
 }
 
 /**

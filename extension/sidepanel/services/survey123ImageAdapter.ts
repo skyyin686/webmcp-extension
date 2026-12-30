@@ -4,7 +4,7 @@
  */
 
 import { Validator } from '@cfworker/json-schema';
-import { inspectImage, MAX_ATTACHMENTS, validateAttachmentFile } from '../../../shared/attachments.ts';
+import { inspectImage, MAX_ATTACHMENTS, MAX_IMAGE_CHAT_BODY_BYTES, validateAttachmentFile } from '../../../shared/attachments.ts';
 import { isSurveyDeployment, type SurveyDeployment } from '../../../shared/survey123Deployments.ts';
 import {
   UserFacingError, type AttachmentSummary, type AttachmentToolConsent, type PendingSurveyQuestion, type PhotoReplacementPreview, type SurveyPhotoQuestion,
@@ -58,6 +58,13 @@ function imageWriter(tool: WebMCPTool): tool is SurveyWriter {
 }
 
 interface Pair { reader: WebMCPTool; writer: SurveyWriter; frameId: number }
+export function isSurveyReader(reader: WebMCPTool): boolean {
+  const schema = reader.inputSchema ?? {};
+  return reader.name === 'read_form' && reader.readOnlyHint === true && reader.consequentialHint !== true &&
+    (schema.type === undefined || schema.type === 'object') &&
+    (schema.properties === undefined || (record(schema.properties) && !Object.keys(schema.properties).length)) && valid(schema, {});
+}
+
 export function surveyToolPairs(tools: readonly WebMCPTool[]): Pair[] {
   const pairs: Pair[] = [];
   for (const writer of tools) {
@@ -66,11 +73,7 @@ export function surveyToolPairs(tools: readonly WebMCPTool[]): Pair[] {
     const readers = tools.filter((tool) => tool.frameId === frameId && tool.name === 'read_form');
     if (readers.length !== 1) continue;
     const reader = readers[0];
-    if (reader.readOnlyHint !== true || reader.consequentialHint === true) continue;
-    const schema = reader.inputSchema ?? {};
-    if ((schema.type !== undefined && schema.type !== 'object') ||
-        (schema.properties !== undefined && (!record(schema.properties) || Object.keys(schema.properties).length > 0)) ||
-        !valid(schema, {})) continue;
+    if (!isSurveyReader(reader)) continue;
     pairs.push({ reader, writer, frameId });
   }
   return pairs;
@@ -81,33 +84,81 @@ function valid(schema: Schema, value: unknown): boolean {
   catch { return false; } // Unknown schemas never authorize a lookup, write or success receipt.
 }
 
-function decodeResult(raw: unknown): unknown {
+function decodeResult(raw: unknown, limit: number): unknown {
   let value = raw;
   for (let depth = 0; depth < 2 && typeof value === 'string'; depth++) {
-    if (value.length > 2 * 1024 * 1024) return undefined;
+    if (value.length > limit || new TextEncoder().encode(value).byteLength > limit) return undefined;
     try { value = JSON.parse(value); } catch { return undefined; }
   }
   return value;
 }
 
-function payload(raw: unknown, schema?: Schema): { body: Schema; isError: boolean } | undefined {
-  const envelope = decodeResult(raw);
+function payload(raw: unknown, schema?: Schema, limit = 2 * 1024 * 1024): { body: Schema; isError: boolean; wrapped: boolean } | undefined {
+  const envelope = decodeResult(raw, limit);
   if (!record(envelope)) return undefined;
   let body: unknown = envelope;
   if ('structuredContent' in envelope) body = envelope.structuredContent;
   else if (Array.isArray(envelope.content)) {
     const [part] = envelope.content;
     if (envelope.content.length !== 1 || !record(part) || part.type !== 'text') return undefined;
-    body = decodeResult(part.text);
+    body = decodeResult(part.text, limit);
   }
-  return record(body) && (!schema || valid(schema, body)) ? { body, isError: envelope.isError === true || body.isError === true } : undefined;
+  return record(body) && (!schema || valid(schema, body))
+    ? { body, wrapped: body !== envelope, isError: envelope.isError === true || body.isError === true } : undefined;
+}
+
+/** A write receipt permits a fresh read, not another write or a claim that all answers were applied. */
+export function reviewAfterSurveyWrite(raw: unknown, session: string, schema?: Schema): 'write' | 'preview' | undefined {
+  const receipt = payload(raw, schema);
+  const body = receipt?.body;
+  if (!body || body.formSessionId !== session || body.submitted === true || !Array.isArray(body.results) ||
+      !body.results.every(row => record(row) && typeof row.path === 'string' &&
+        (!('formSessionId' in row) || row.formSessionId === session))) return undefined;
+  switch (body.status) {
+    case 'completed':
+      return receipt.isError ? undefined : 'write';
+    case 'partial':
+    case 'failed':
+      return 'write';
+    case 'confirmation_required':
+      return body.results.every(row => row.mutation === 'not_modified') ? 'preview' : 'write';
+    default:
+      return undefined;
+  }
+}
+
+export function checkSurveyWriteInput(args: Schema, parameters: Schema): void {
+  if (!Array.isArray(args.answers) || !args.answers.length || !valid(parameters, args)) {
+    throw new UserFacingError('The apply_answers input does not match the declared schema. No write was sent.');
+  }
+}
+
+export function readFormPayload(raw: unknown, schema?: Schema) {
+  // Chrome normally returns a string. Stop large object receipts before allocating another complete copy.
+  const tooLarge = () => new UserFacingError('The read_form receipt exceeds 6 MiB.');
+  if (record(raw)) {
+    let size = 0;
+    raw = JSON.stringify(raw, (key, value: unknown) => {
+      size += key.length + (typeof value === 'string' ? value.length : 1);
+      if (size > MAX_IMAGE_CHAT_BODY_BYTES) throw tooLarge();
+      return value;
+    });
+  }
+  if (typeof raw === 'string' && (raw.length > MAX_IMAGE_CHAT_BODY_BYTES ||
+      new TextEncoder().encode(raw).byteLength > MAX_IMAGE_CHAT_BODY_BYTES)) throw tooLarge();
+  return payload(raw, schema, MAX_IMAGE_CHAT_BODY_BYTES);
+}
+
+export function incompleteForm(body: Schema): boolean {
+  return body.incomplete === true || body.complete === false || body.imagesComplete === false || body.status === 'partial' || body.status === 'incomplete' ||
+    body.status === 'failed' || body.status === 'error' || !!body.error;
 }
 
 interface FormSnapshot { formSessionId: string; questions: SurveyPhotoQuestion[] }
 export function readSurveySnapshot(raw: unknown, schema?: Schema): FormSnapshot {
-  const parsed = payload(raw, schema);
+  const parsed = readFormPayload(raw, schema);
   const body = parsed?.body;
-  if (!body || parsed.isError || typeof body.formSessionId !== 'string' || !body.formSessionId.trim() || !Array.isArray(body.questions)) {
+  if (!body || parsed.isError || incompleteForm(body) || typeof body.formSessionId !== 'string' || !body.formSessionId.trim() || !Array.isArray(body.questions)) {
     throw new UserFacingError('The page did not provide a valid current form session and question tree. No image was sent.');
   }
   if (body.writeUnavailableReason) throw new UserFacingError('The current survey cannot be edited. No image was sent.');
@@ -134,7 +185,8 @@ export function readSurveySnapshot(raw: unknown, schema?: Schema): FormSnapshot 
   return { formSessionId: body.formSessionId, questions };
 }
 
-interface PinnedForm extends Pair { tabId: number; target: ToolExecutionTarget; top: ToolExecutionTarget }
+export interface SurveyDocument { tabId: number; frameId: number; target: ToolExecutionTarget; top: ToolExecutionTarget }
+interface PinnedForm extends Pair, SurveyDocument {}
 type Original = AttachmentSummary & { localImage: NonNullable<AttachmentSummary['localImage']> };
 type Candidate = SurveyPhotoQuestion & { id: string };
 export interface SurveyPhotoBatch extends PinnedForm {
@@ -155,7 +207,15 @@ async function surveyTarget(tabId: number, frameId: number): Promise<ToolExecuti
   catch { throw new UserFacingError('Could not verify the target survey document. No image was sent.'); }
 }
 
-export async function verifySurveyDocument(form: PinnedForm, signal: AbortSignal): Promise<void> {
+export async function pinSurveyRead(tabId: number, frameId: number, deployments: readonly SurveyDeployment[]): Promise<SurveyDocument | undefined> {
+  if (!deployments.length) return undefined;
+  const top = await surveyTarget(tabId, 0);
+  if (!isSurveyDeployment(deployments, top)) return undefined;
+  const target = frameId === 0 ? top : await surveyTarget(tabId, frameId);
+  return isSurveyDeployment(deployments, target) ? { tabId, frameId, top, target } : undefined;
+}
+
+export async function verifySurveyDocument(form: SurveyDocument, signal: AbortSignal): Promise<void> {
   signal.throwIfAborted();
   const top = await surveyTarget(form.tabId, 0);
   const target = form.frameId === 0 ? top : await surveyTarget(form.tabId, form.frameId);
@@ -163,7 +223,7 @@ export async function verifySurveyDocument(form: PinnedForm, signal: AbortSignal
   if (!same(top, form.top) || !same(target, form.target)) throw changed();
 }
 
-function pinnedOptions(form: PinnedForm, tool: WebMCPTool, lookup = false) {
+export function pinnedSurveyOptions(form: SurveyDocument, tool: WebMCPTool, lookup = false) {
   return {
     documentId: form.target.documentId,
     privateContent: true,
@@ -184,7 +244,7 @@ async function snapshot(form: PinnedForm, signal: AbortSignal): Promise<FormSnap
     throw new UserFacingError('The form lookup is not an empty, read-only call. No image was sent.');
   }
   let raw: unknown;
-  try { raw = await executeTabTool(tool.name, {}, form.frameId, form.tabId, pinnedOptions(form, tool, true)); }
+  try { raw = await executeTabTool(tool.name, {}, form.frameId, form.tabId, pinnedSurveyOptions(form, tool, true)); }
   catch { throw new UserFacingError('Could not read this form from its verified document. No image was sent.'); }
   signal.throwIfAborted();
   return readSurveySnapshot(raw, tool.outputSchema);
@@ -420,7 +480,7 @@ export async function writeSurveyPhoto(
     if (confirmation && confirmation.preview.expiresAt <= Date.now()) return 'replacement-expired';
     beforeDispatch(confirmation ? 'replacement' : 'initial');
     try {
-      const raw = await executeTabTool(plan.writer.name, args, plan.frameId, plan.tabId, pinnedOptions(plan, plan.writer));
+      const raw = await executeTabTool(plan.writer.name, args, plan.frameId, plan.tabId, pinnedSurveyOptions(plan, plan.writer));
       signal.throwIfAborted();
       return surveyPhotoReceipt(raw, plan.path, plan.formSessionId, plan.writer.outputSchema);
     } catch (error) {

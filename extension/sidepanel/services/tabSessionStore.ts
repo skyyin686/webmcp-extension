@@ -80,6 +80,7 @@ interface TabSessionInternals {
   /** Identifies the conversation to whichever backend is holding it. */
   chatId?: string;
   hasModelHistory: boolean;
+  hasFormImages?: boolean;
   abortController: AbortController | null;
   /** The activity of the turn in flight, for the message it ends up on. */
   turnLogs: ActivityEntry[];
@@ -217,6 +218,7 @@ class TabSessionStore {
       }
       internals.turnLogs = [];
       internals.hasModelHistory = false;
+      internals.hasFormImages = false;
     }
     clearSessionToolPermissions(tabId);
     this.update(tabId, {

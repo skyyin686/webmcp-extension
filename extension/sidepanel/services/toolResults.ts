@@ -5,7 +5,10 @@
 
 import { type OutputUnit, Validator } from '@cfworker/json-schema';
 import { isToolUntrusted } from './toolEncoder.js';
-import { type WebMCPTool } from '../types/index.js';
+import { UserFacingError, type WebMCPTool } from '../types/index.js';
+import { incompleteForm, readFormPayload } from './survey123ImageAdapter.js';
+import { AttachmentValidationError, inspectModelImage } from '../../../shared/attachments.ts';
+import type { FormToolImage } from '../../../shared/formToolImages.ts';
 
 /**
  * What happens to a tool's result on its way back to the model: it is cut to
@@ -16,6 +19,115 @@ import { type WebMCPTool } from '../types/index.js';
 
 /** Tool results longer than this are cut, so a page cannot flood the model's context. */
 export const MAX_TOOL_RESPONSE_CHARS = 100000;
+
+export class FormReadError extends UserFacingError {}
+
+const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
+
+/** Only authored image slots are traversed. The pointer also identifies the enclosing repeat instance, even for identical paths. */
+export function splitFormIllustrations(raw: unknown, verified: boolean, schema?: WebMCPTool['outputSchema'], expectedSession?: string):
+  { formSessionId: string; text: string; images: FormToolImage[] } | undefined {
+  const fail = (reason: string): never => { throw new FormReadError(`${reason} No form illustration batch was delivered.`); };
+  let parsed: ReturnType<typeof readFormPayload>;
+  try { parsed = readFormPayload(raw, verified ? schema : undefined); }
+  catch (error) { return fail(error instanceof UserFacingError ? error.message : 'Invalid or excessively nested read_form receipt.'); }
+  if (!parsed || parsed.isError) {
+    if (verified || (typeof raw === 'string' ? raw.includes('images') : object(raw) && JSON.stringify(raw).includes('"images"'))) {
+      return fail('read_form failed or returned an invalid form receipt.');
+    }
+    return undefined;
+  }
+  const { body } = parsed;
+  if (typeof body.formSessionId !== 'string' || !body.formSessionId.trim() || !Array.isArray(body.questions)) {
+    if (verified || JSON.stringify(body).includes('"images"')) return fail('read_form did not return a current form and question tree.');
+    return undefined;
+  }
+  if (expectedSession !== undefined && body.formSessionId !== expectedSession) {
+    return fail('The form session changed. The original form was not rechecked.');
+  }
+  if (incompleteForm(body)) return fail('The page reported an incomplete read_form result.');
+  const images: FormToolImage[] = [];
+  const slots = new Set<unknown>();
+  let altOnly = 0, visited = 0;
+  function budget(depth: number) {
+    if (++visited > 10000 || depth > 64) fail('The form exceeds the supported tree size or depth.');
+  }
+  function take(node: Record<string, unknown>, location: string) {
+    if (!('images' in node)) return;
+    if (!Array.isArray(node.images)) return fail(`Invalid image list at ${location}.`);
+    const entries = node.images.map((item: unknown, index: number) => {
+      budget(0);
+      const ref = `${location}/images/${index}`;
+      if (!object(item) || !(item.alt === null || typeof item.alt === 'string')) return fail(`Invalid illustration at ${ref}.`);
+      if ('error' in item) return fail(`The page could not read the illustration at ${ref}.`);
+      if (Object.keys(item).length === 1) { altOnly++; return { alt: item.alt }; }
+      if (!verified) return fail('This document is not authorized to share Survey123 illustrations.');
+      if (item.mediaType !== 'image/png' || typeof item.data !== 'string') return fail(`Invalid PNG data at ${ref}.`);
+      try { inspectModelImage(item.data, item.mediaType); } catch (e) {
+        if (!(e instanceof AttachmentValidationError)) throw e;
+        return fail(`${ref}: ${e.message}`);
+      }
+      images.push({ ref, mediaType: item.mediaType, data: item.data });
+      // Preserve the page path, labels and repeat instance metadata in the tree, never the bytes or source URL.
+      return { alt: item.alt, imagePart: images.length };
+    });
+    slots.add(entries);
+    node.images = entries;
+  }
+  function visit(nodes: unknown[], pointer: string, depth: number) {
+    nodes.forEach((node, i) => {
+      budget(depth);
+      if (!object(node)) { if (verified) fail('Invalid node in the form tree.'); return; }
+      const at = `${pointer}/${i}`;
+      if (node.kind === 'question' || node.kind === 'note' || node.kind === 'page' || node.kind === 'group' || node.kind === 'repeat') {
+        if ((node.kind === 'question' || node.kind === 'note') && Array.isArray(node.images) && node.images.length &&
+          (typeof node.path !== 'string' || !node.path.startsWith('/'))) return fail(`Missing form path at ${at}.`);
+        take(node, at);
+      } else if (node.images !== undefined) return fail(`Unknown illustration owner at ${at}.`);
+      if (node.kind === 'page' || node.kind === 'group') {
+        if (!Array.isArray(node.questions)) return fail(`Missing question list at ${at}.`);
+        visit(node.questions, `${at}/questions`, depth + 1);
+      } else if (node.kind === 'repeat') {
+        if (!Array.isArray(node.instances)) return fail(`Missing repeat instances at ${at}.`);
+        node.instances.forEach((instance: unknown, index: number) => {
+          budget(depth);
+          if (!object(instance) || !Array.isArray(instance.questions)) return fail(`Invalid repeat instance at ${at}/instances/${index}.`);
+          visit(instance.questions, `${at}/instances/${index}/questions`, depth + 1);
+        });
+      }
+    });
+  }
+  if (object(body.surveyInfo)) for (const region of ['header', 'description']) {
+    const node = body.surveyInfo[region];
+    if (object(node)) take(node, `/surveyInfo/${region}`);
+  }
+  visit(body.questions, '/questions', 0);
+  let removedPrivateData = false;
+  const text = JSON.stringify(body, (key, value: unknown) => {
+    if (/^(?:data|src|url|href|answer|answers|currentValue|attachments|files)$/i.test(key) ||
+        (key === 'images' && !slots.has(value))) {
+      removedPrivateData = true;
+      return undefined;
+    }
+    if (typeof value === 'string' && /\/\/|data:image\/|\?/i.test(value)) return value.replace(/\S+/g, word => {
+      if (!/\/\/|data:image\//i.test(word) && !(word.includes('?') && word.includes('='))) return word;
+      removedPrivateData = true;
+      return '[address omitted]';
+    });
+    return value;
+  });
+  if (!verified) {
+    if (removedPrivateData) return fail('Unverified form data cannot be shared as a text fallback.');
+    return undefined;
+  }
+  // Leave direct legacy receipts to the existing text/JSON pipeline. Never forward an envelope's unused alternate content.
+  if (!images.length && !removedPrivateData && !parsed.wrapped && expectedSession === undefined) return undefined;
+  const notice = images.length && altOnly ? `\n${altOnly} illustration(s) have only alt metadata; no pixels are available for those entries.` : '';
+  if ((images.length || expectedSession !== undefined) && text.length + notice.length > MAX_TOOL_RESPONSE_CHARS) {
+    return fail('The form text exceeds 100,000 characters after removing image data.');
+  }
+  return { formSessionId: body.formSessionId, text: text + notice, images };
+}
 
 export function applyTokenLimit(result: unknown): unknown {
   if (result === undefined || result === null) return result;
